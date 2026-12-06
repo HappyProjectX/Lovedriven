@@ -1,0 +1,1483 @@
+import React, { useEffect, useRef } from 'react';
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import {
+  SLED_SKINS,
+  TRACK_CONFIGS,
+  TRACK_HALF_WIDTH,
+  iceRutOffsetX,
+  trackCenterX,
+  trackElevationY,
+} from '../data/gameData';
+import { createSnowParticleTexture } from '../engine/proceduralTextures';
+import { GhostSledRig, SledRig, buildGhostSled, buildPlayerSled } from '../engine/sledBuilder';
+import { TrackWorld, buildTrackWorld } from '../engine/trackWorld';
+import {
+  GamePhase,
+  GhostRun,
+  GhostSample,
+  LiveTelemetry,
+  RunSummary,
+  SledSkinId,
+  TrackModeId,
+  UpgradeLevels,
+} from '../types/game';
+import { soundEngine } from '../utils/sound';
+import { hapticImpact, hapticNotify } from '../utils/telegram';
+
+interface SledViewportProps {
+  phase: GamePhase;
+  runKey: number;
+  trackSeed: string;
+  trackId: TrackModeId;
+  skinId: SledSkinId;
+  upgrades: UpgradeLevels;
+  ghosts: GhostRun[];
+  playerName: string;
+  playerHandle: string;
+  playerId: string;
+  previousBest: number | null;
+  squadCount: number;
+  starsPassActive: boolean;
+  triggerActionRef: React.MutableRefObject<(() => void) | null>;
+  onTelemetry: (t: LiveTelemetry) => void;
+  onFinish: (summary: RunSummary) => void;
+}
+
+const _vecA = new THREE.Vector3();
+const _vecB = new THREE.Vector3();
+const _mat4 = new THREE.Matrix4();
+const _quat = new THREE.Quaternion();
+const _scaleZero = new THREE.Vector3(0, 0, 0);
+const _scaleOne = new THREE.Vector3(1, 1, 1);
+
+function sampleGhostAtTime(ghost: GhostRun, t: number): { z: number; x: number; roll: number } {
+  const s = ghost.samples;
+  if (s.length === 0) return { z: 0, x: 0, roll: 0 };
+  if (t <= s[0].t) return s[0];
+  const last = s[s.length - 1];
+  if (t >= last.t) return last;
+
+  let lo = 0;
+  let hi = s.length - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (s[mid].t <= t) lo = mid;
+    else hi = mid;
+  }
+  const a = s[lo];
+  const b = s[hi];
+  const span = Math.max(0.0001, b.t - a.t);
+  const alpha = (t - a.t) / span;
+  return {
+    z: THREE.MathUtils.lerp(a.z, b.z, alpha),
+    x: THREE.MathUtils.lerp(a.x, b.x, alpha),
+    roll: THREE.MathUtils.lerp(a.roll, b.roll, alpha),
+  };
+}
+
+function createSkyDome(skyMode: 0 | 1 | 2): {
+  mesh: THREE.Mesh;
+  uniforms: { uTime: { value: number }; uMode: { value: number }; uSunDir: { value: THREE.Vector3 } };
+  dispose: () => void;
+} {
+  const geo = new THREE.SphereGeometry(370, 32, 22);
+  const uniforms = {
+    uTime: { value: 0 },
+    uMode: { value: skyMode },
+    uSunDir: { value: new THREE.Vector3(0.42, 0.34, 0.84).normalize() },
+  };
+  const mat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    fog: false,
+    uniforms,
+    vertexShader: `
+      varying vec3 vWorldDir;
+      void main() {
+        vWorldDir = normalize(position);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vWorldDir;
+      uniform float uTime;
+      uniform float uMode;
+      uniform vec3 uSunDir;
+
+      float hash(vec2 p) {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+      }
+
+      void main() {
+        vec3 dir = normalize(vWorldDir);
+        float h = clamp(dir.y, -0.2, 1.0);
+        vec3 col = vec3(0.0);
+
+        if (uMode < 0.5) {
+          // Golden Glacier Sunset
+          vec3 zenith = vec3(0.09, 0.21, 0.48);
+          vec3 midSky = vec3(0.38, 0.65, 0.94);
+          vec3 horizon = vec3(0.84, 0.90, 0.98);
+          vec3 warmGlow = vec3(1.0, 0.87, 0.68);
+          col = mix(horizon, midSky, smoothstep(-0.02, 0.26, h));
+          col = mix(col, zenith, smoothstep(0.22, 0.78, h));
+          float sunAmt = max(dot(dir, uSunDir), 0.0);
+          col += warmGlow * pow(sunAmt, 7.0) * 0.42;
+          col += vec3(1.0, 0.96, 0.86) * pow(sunAmt, 96.0) * 0.95;
+        } else if (uMode < 1.5) {
+          // Northern Lights Aurora Borealis Night
+          vec3 zenith = vec3(0.02, 0.04, 0.11);
+          vec3 horizon = vec3(0.05, 0.11, 0.22);
+          col = mix(horizon, zenith, smoothstep(0.0, 0.72, h));
+
+          // Subtle starfield
+          vec2 starUv = floor(dir.xz / max(0.15, abs(dir.y) + 0.25) * 48.0);
+          float st = hash(starUv);
+          if (st > 0.985 && h > 0.08) {
+            col += vec3(0.75, 0.88, 1.0) * (0.4 + 0.5 * sin(uTime * 2.5 + st * 40.0));
+          }
+
+          // Animated shimmering Aurora ribbon
+          float wave = sin(dir.x * 7.5 + uTime * 0.55) * 0.14 + cos(dir.z * 5.0 - uTime * 0.35) * 0.08;
+          float band = exp(-pow((h - 0.32 - wave) * 7.5, 2.0));
+          float curtain = 0.55 + 0.45 * sin(dir.x * 24.0 + uTime * 1.4 + dir.z * 8.0);
+          vec3 auroraGreen = vec3(0.12, 0.95, 0.68);
+          vec3 auroraViolet = vec3(0.45, 0.32, 0.98);
+          col += mix(auroraGreen, auroraViolet, smoothstep(0.2, 0.52, h)) * band * curtain * 0.72;
+        } else {
+          // Adrenaline Peak High-Altitude Pink/Sapphire Twilight
+          vec3 zenith = vec3(0.12, 0.11, 0.36);
+          vec3 midSky = vec3(0.48, 0.34, 0.68);
+          vec3 horizon = vec3(0.92, 0.84, 0.94);
+          vec3 sunTint = vec3(1.0, 0.68, 0.52);
+          col = mix(horizon, midSky, smoothstep(-0.02, 0.28, h));
+          col = mix(col, zenith, smoothstep(0.24, 0.8, h));
+          float sunAmt = max(dot(dir, uSunDir), 0.0);
+          col += sunTint * pow(sunAmt, 6.0) * 0.52;
+          col += vec3(1.0, 0.92, 0.82) * pow(sunAmt, 84.0) * 0.9;
+        }
+
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+  });
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  return {
+    mesh,
+    uniforms,
+    dispose: () => {
+      geo.dispose();
+      mat.dispose();
+    },
+  };
+}
+
+export const SledViewport: React.FC<SledViewportProps> = ({
+  phase,
+  runKey,
+  trackSeed,
+  trackId,
+  skinId,
+  upgrades,
+  ghosts,
+  playerName,
+  playerHandle,
+  playerId,
+  previousBest,
+  squadCount,
+  starsPassActive,
+  triggerActionRef,
+  onTelemetry,
+  onFinish,
+}) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  const propsRef = useRef({
+    phase,
+    runKey,
+    trackSeed,
+    trackId,
+    skinId,
+    upgrades,
+    ghosts,
+    playerName,
+    playerHandle,
+    playerId,
+    previousBest,
+    squadCount,
+    starsPassActive,
+    onTelemetry,
+    onFinish,
+  });
+  propsRef.current = {
+    phase,
+    runKey,
+    trackSeed,
+    trackId,
+    skinId,
+    upgrades,
+    ghosts,
+    playerName,
+    playerHandle,
+    playerId,
+    previousBest,
+    squadCount,
+    starsPassActive,
+    onTelemetry,
+    onFinish,
+  };
+
+  const rebuildSledRef = useRef<((skin: SledSkinId) => void) | null>(null);
+  const resetRaceRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    rebuildSledRef.current?.(skinId);
+  }, [skinId]);
+
+  useEffect(() => {
+    if (phase === 'racing') {
+      resetRaceRef.current?.();
+    }
+  }, [phase, runKey]);
+
+  useEffect(() => {
+    const mount = containerRef.current;
+    if (!mount) return;
+
+    const cfg = TRACK_CONFIGS[trackId];
+
+    const isSoftwareGl = (() => {
+      const probe = document.createElement('canvas').getContext('webgl2');
+      if (!probe) return true;
+      const ext = probe.getExtension('WEBGL_debug_renderer_info');
+      const param = ext ? ext.UNMASKED_RENDERER_WEBGL : probe.RENDERER;
+      const gpu = String(probe.getParameter(param));
+      probe.getExtension('WEBGL_lose_context')?.loseContext();
+      return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    })();
+
+    const width = mount.clientWidth || window.innerWidth;
+    const height = mount.clientHeight || window.innerHeight;
+
+    const renderer = new THREE.WebGLRenderer({
+      antialias: !isSoftwareGl,
+      powerPreference: 'high-performance',
+    });
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = trackId === 'aurora' ? 1.24 : 1.1;
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(width, height);
+    renderer.shadowMap.enabled = !isSoftwareGl;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    mount.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const horizonColor = new THREE.Color(cfg.fogColor);
+    scene.background = horizonColor;
+    scene.fog = new THREE.FogExp2(cfg.fogColor, cfg.fogDensity);
+
+    const skyDome = createSkyDome(cfg.skyMode);
+    scene.add(skyDome.mesh);
+
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    scene.environment = envTex;
+    pmrem.dispose();
+
+    const camera = new THREE.PerspectiveCamera(62, width / height, 0.2, 460);
+
+    const hemiLight = new THREE.HemisphereLight(cfg.hemiSky, cfg.hemiGround, trackId === 'aurora' ? 0.65 : 0.9);
+    scene.add(hemiLight);
+
+    const sunLight = new THREE.DirectionalLight(cfg.sunColor, cfg.sunIntensity);
+    sunLight.position.set(45, 72, 35);
+    sunLight.castShadow = !isSoftwareGl;
+    sunLight.shadow.mapSize.set(isSoftwareGl ? 1024 : 2048, isSoftwareGl ? 1024 : 2048);
+    sunLight.shadow.camera.left = -26;
+    sunLight.shadow.camera.right = 26;
+    sunLight.shadow.camera.top = 26;
+    sunLight.shadow.camera.bottom = -26;
+    sunLight.shadow.camera.near = 5;
+    sunLight.shadow.camera.far = 150;
+    sunLight.shadow.bias = -0.0004;
+    sunLight.shadow.normalBias = 0.02;
+    scene.add(sunLight);
+    scene.add(sunLight.target);
+
+    const rimLight = new THREE.DirectionalLight(trackId === 'aurora' ? 0x2dd4bf : 0x7dd3fc, 0.9);
+    rimLight.position.set(-34, 24, -30);
+    scene.add(rimLight);
+
+    // Night Headlight SpotLight for Aurora Mode
+    const headLight = new THREE.SpotLight(0xe0f2fe, trackId === 'aurora' ? 65 : 0, 72, Math.PI / 4.2, 0.48, 1.3);
+    scene.add(headLight);
+    scene.add(headLight.target);
+
+    const maxAnisotropy = renderer.capabilities.getMaxAnisotropy();
+
+    const trackWorld: TrackWorld = buildTrackWorld(propsRef.current.trackSeed, trackId, maxAnisotropy);
+    scene.add(trackWorld.group);
+
+    let sledRig: SledRig = buildPlayerSled(propsRef.current.skinId, maxAnisotropy);
+    scene.add(sledRig.root);
+
+    rebuildSledRef.current = (newSkin: SledSkinId) => {
+      const oldPos = sledRig.root.position.clone();
+      const oldRot = sledRig.root.rotation.clone();
+      scene.remove(sledRig.root);
+      sledRig.dispose();
+      sledRig = buildPlayerSled(newSkin, maxAnisotropy);
+      sledRig.root.position.copy(oldPos);
+      sledRig.root.rotation.copy(oldRot);
+      scene.add(sledRig.root);
+    };
+
+    const ghostColors = [0x38bdf8, 0xa855f7, 0xfbbf24, 0xf97316];
+    let ghostRigs: Array<{ ghost: GhostRun; rig: GhostSledRig; passed: boolean }> = [];
+
+    const syncGhosts = () => {
+      ghostRigs.forEach((g) => {
+        scene.remove(g.rig.root);
+        g.rig.dispose();
+      });
+      ghostRigs = propsRef.current.ghosts.map((ghost, idx) => {
+        const isFriend = Boolean(ghost.isChallengedFriend);
+        const col = isFriend ? 0xf97316 : ghostColors[idx % ghostColors.length];
+        const rig = buildGhostSled(ghost.racerName, isFriend, col);
+        scene.add(rig.root);
+        return { ghost, rig, passed: false };
+      });
+    };
+    syncGhosts();
+
+    // Real-time twin carved runner trails
+    const trailNodes = 40;
+    const buildRunnerTrail = () => {
+      const pos = new Float32Array(trailNodes * 2 * 3);
+      const idx: number[] = [];
+      for (let i = 0; i < trailNodes - 1; i++) {
+        const a = i * 2;
+        const b = a + 1;
+        const c = a + 2;
+        const d = a + 3;
+        idx.push(a, c, b, b, c, d);
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      geo.setIndex(idx);
+      const mat = new THREE.MeshBasicMaterial({
+        color: trackId === 'aurora' ? 0x5eead4 : 0xbae6fd,
+        transparent: true,
+        opacity: 0.55,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -3,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.frustumCulled = false;
+      scene.add(mesh);
+      return { geo, mat, mesh, pos };
+    };
+    const leftTrail = buildRunnerTrail();
+    const rightTrail = buildRunnerTrail();
+    const trailHistory: Array<{ lx: number; rx: number; y: number; z: number }> = [];
+
+    // Speed Wind Streaks
+    const streakCount = 44;
+    const streakPos = new Float32Array(streakCount * 2 * 3);
+    const streakOffsets = new Float32Array(streakCount * 3);
+    for (let i = 0; i < streakCount; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const rad = 3.2 + Math.random() * 6.5;
+      streakOffsets[i * 3] = Math.cos(angle) * rad;
+      streakOffsets[i * 3 + 1] = Math.sin(angle) * rad * 0.6 + 1.2;
+      streakOffsets[i * 3 + 2] = Math.random() * 24;
+    }
+    const streakGeo = new THREE.BufferGeometry();
+    streakGeo.setAttribute('position', new THREE.BufferAttribute(streakPos, 3));
+    const streakMat = new THREE.LineBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.0,
+    });
+    const streakLines = new THREE.LineSegments(streakGeo, streakMat);
+    streakLines.frustumCulled = false;
+    scene.add(streakLines);
+
+    // Snowfall, Runner Spray, and Ice-Rut Frost Sparks
+    const particleCount = 360;
+    const pPositions = new Float32Array(particleCount * 3);
+    const pOffsets = new Float32Array(particleCount * 3);
+    for (let i = 0; i < particleCount; i++) {
+      pOffsets[i * 3] = (Math.random() - 0.5) * 38;
+      pOffsets[i * 3 + 1] = Math.random() * 17;
+      pOffsets[i * 3 + 2] = (Math.random() - 0.2) * 56;
+    }
+    const pGeo = new THREE.BufferGeometry();
+    pGeo.setAttribute('position', new THREE.BufferAttribute(pPositions, 3));
+    const snowSpriteTex = createSnowParticleTexture();
+    const pMat = new THREE.PointsMaterial({
+      color: 0xffffff,
+      map: snowSpriteTex,
+      size: 0.36,
+      transparent: true,
+      opacity: 0.85,
+      depthWrite: false,
+    });
+    const snowParticles = new THREE.Points(pGeo, pMat);
+    snowParticles.frustumCulled = false;
+    scene.add(snowParticles);
+
+    const sprayCount = 68;
+    const sprayPos = new Float32Array(sprayCount * 3);
+    const sprayVel = new Float32Array(sprayCount * 3);
+    const sprayLife = new Float32Array(sprayCount);
+    const sprayGeo = new THREE.BufferGeometry();
+    sprayGeo.setAttribute('position', new THREE.BufferAttribute(sprayPos, 3));
+    const sprayMat = new THREE.PointsMaterial({
+      color: 0xf0f9ff,
+      map: snowSpriteTex,
+      size: 0.58,
+      transparent: true,
+      opacity: 0.78,
+      depthWrite: false,
+    });
+    const sprayPoints = new THREE.Points(sprayGeo, sprayMat);
+    sprayPoints.frustumCulled = false;
+    scene.add(sprayPoints);
+
+    // Ice sparks when carving inside the carved ice groove
+    const sparkCount = 40;
+    const sparkPos = new Float32Array(sparkCount * 3);
+    const sparkVel = new Float32Array(sparkCount * 3);
+    const sparkLife = new Float32Array(sparkCount);
+    const sparkGeo = new THREE.BufferGeometry();
+    sparkGeo.setAttribute('position', new THREE.BufferAttribute(sparkPos, 3));
+    const sparkMat = new THREE.PointsMaterial({
+      color: trackId === 'aurora' ? 0x2dd4bf : 0x38bdf8,
+      map: snowSpriteTex,
+      size: 0.34,
+      transparent: true,
+      opacity: 0.92,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const sparkPoints = new THREE.Points(sparkGeo, sparkMat);
+    sparkPoints.frustumCulled = false;
+    scene.add(sparkPoints);
+
+    const sim = {
+      z: 0,
+      localX: 0,
+      vx: 0,
+      speed: 0,
+      y: 0,
+      vy: 0,
+      airborne: false,
+      flipProgress: 0,
+      flipsTarget: 0,
+      flipsDoneThisJump: 0,
+      roll: 0,
+      camBankRoll: 0,
+      elapsedTime: 0,
+      countdownTimer: 2.6,
+      lastBeepSec: 3,
+      nitroCharge: 45,
+      nitroTimer: 0,
+      landingBoostTimer: 0,
+      iceRutMeters: 0,
+      iceRutStreakSec: 0,
+      tricksDone: 0,
+      overtakes: 0,
+      frostEarned: 0,
+      crystalsEarned: 0,
+      comboCount: 1,
+      peakCombo: 1,
+      comboDecayTimer: 0,
+      maxSpeedKmh: 0,
+      crashStunTimer: 0,
+      camShake: 0,
+      camBounceY: 0,
+      bannerEvent: null as string | null,
+      bannerTimer: 0,
+      samples: [] as GhostSample[],
+      nextSampleTime: 0,
+      finished: false,
+      hudTimer: 0,
+      wasInSlipstream: false,
+      wasOnIceRut: false,
+      orbitAngle: 0,
+    };
+
+    const setBanner = (msg: string, dur = 1.4) => {
+      sim.bannerEvent = msg;
+      sim.bannerTimer = dur;
+    };
+
+    const bumpCombo = () => {
+      sim.comboCount = Math.min(5, sim.comboCount + 1);
+      if (sim.comboCount > sim.peakCombo) sim.peakCombo = sim.comboCount;
+      sim.comboDecayTimer = 4.2;
+    };
+
+    const resetCollectiblesAndRocks = () => {
+      trackWorld.rocks.forEach((r) => {
+        r.hit = false;
+        r.nearMissed = false;
+      });
+      trackWorld.speedGates.forEach((g) => {
+        g.passed = false;
+      });
+      trackWorld.collectibles.forEach((c) => {
+        c.collected = false;
+        _mat4.compose(_vecA.set(c.x, c.y, c.z), _quat.identity(), _scaleOne);
+        if (c.kind === 'coin') trackWorld.coinInstanced.setMatrixAt(c.meshIndex, _mat4);
+        else trackWorld.crystalInstanced.setMatrixAt(c.meshIndex, _mat4);
+      });
+      trackWorld.coinInstanced.instanceMatrix.needsUpdate = true;
+      trackWorld.crystalInstanced.instanceMatrix.needsUpdate = true;
+    };
+
+    resetRaceRef.current = () => {
+      syncGhosts();
+      resetCollectiblesAndRocks();
+      trailHistory.length = 0;
+      leftTrail.pos.fill(0);
+      rightTrail.pos.fill(0);
+      leftTrail.geo.attributes.position.needsUpdate = true;
+      rightTrail.geo.attributes.position.needsUpdate = true;
+
+      sim.z = 0;
+      sim.localX = 0;
+      sim.vx = 0;
+      sim.speed = 0;
+      sim.y = trackElevationY(0, trackWorld.curve);
+      sim.vy = 0;
+      sim.airborne = false;
+      sim.flipProgress = 0;
+      sim.flipsTarget = 0;
+      sim.flipsDoneThisJump = 0;
+      sim.roll = 0;
+      sim.camBankRoll = 0;
+      sim.elapsedTime = 0;
+      sim.countdownTimer = 2.6;
+      sim.lastBeepSec = 3;
+      sim.nitroCharge = 45;
+      sim.nitroTimer = 0;
+      sim.landingBoostTimer = 0;
+      sim.iceRutMeters = 0;
+      sim.iceRutStreakSec = 0;
+      sim.tricksDone = 0;
+      sim.overtakes = 0;
+      sim.frostEarned = 0;
+      sim.crystalsEarned = 0;
+      sim.comboCount = 1;
+      sim.peakCombo = 1;
+      sim.comboDecayTimer = 0;
+      sim.maxSpeedKmh = 0;
+      sim.crashStunTimer = 0;
+      sim.camShake = 0;
+      sim.camBounceY = 0;
+      sim.bannerEvent = null;
+      sim.bannerTimer = 0;
+      sim.samples = [{ t: 0, z: 0, x: 0, roll: 0 }];
+      sim.nextSampleTime = 0.25;
+      sim.finished = false;
+      sim.hudTimer = 0;
+      sim.wasInSlipstream = false;
+      sim.wasOnIceRut = false;
+      ghostRigs.forEach((g) => {
+        g.passed = false;
+      });
+    };
+
+    const input = {
+      steerAxis: 0,
+      leftKey: false,
+      rightKey: false,
+      pointerActive: false,
+      anchorPointerX: 0,
+      dragSteer: 0,
+    };
+
+    const handleTriggerAction = () => {
+      if (propsRef.current.phase !== 'racing' || sim.countdownTimer > 0 || sim.finished) return;
+      soundEngine.unlock();
+
+      if (sim.airborne) {
+        if (sim.flipsTarget < 2 && sim.flipsDoneThisJump < 2) {
+          sim.flipsTarget += 1;
+          sim.flipsDoneThisJump += 1;
+          sim.tricksDone += 1;
+          bumpCombo();
+          const isDouble = sim.flipsDoneThisJump === 2;
+          const bonusFrost = (isDouble ? 45 : 25) * sim.comboCount;
+          sim.nitroCharge = Math.min(100, sim.nitroCharge + (isDouble ? 35 : 30));
+          sim.frostEarned += bonusFrost;
+          setBanner(isDouble ? `ДВОЙНОЕ САЛЬТО ×${sim.comboCount}!` : `ТРЮК 360° · +${bonusFrost} FROST`);
+          soundEngine.playTrick(isDouble);
+          hapticImpact(isDouble ? 'heavy' : 'medium');
+        }
+        return;
+      }
+
+      if (sim.nitroCharge >= 35 && sim.nitroTimer <= 0) {
+        const boostDuration = 1.85 + (propsRef.current.upgrades.booster - 1) * 0.38;
+        sim.nitroTimer = boostDuration;
+        sim.nitroCharge = Math.max(0, sim.nitroCharge - 50);
+        sim.camShake = 0.24;
+        setBanner('ТЕРМО-БУСТ!');
+        soundEngine.playBoost();
+        hapticImpact('heavy');
+      }
+    };
+    triggerActionRef.current = handleTriggerAction;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A' || e.key === 'ф' || e.key === 'Ф') {
+        input.leftKey = true;
+      }
+      if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D' || e.key === 'в' || e.key === 'В') {
+        input.rightKey = true;
+      }
+      if (e.key === ' ' || e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W') {
+        handleTriggerAction();
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A' || e.key === 'ф' || e.key === 'Ф') {
+        input.leftKey = false;
+      }
+      if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D' || e.key === 'в' || e.key === 'В') {
+        input.rightKey = false;
+      }
+    };
+
+    const canvasEl = renderer.domElement;
+    const onPointerDown = (e: PointerEvent) => {
+      soundEngine.unlock();
+      input.pointerActive = true;
+      input.anchorPointerX = e.clientX;
+      input.dragSteer = 0;
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (!input.pointerActive) return;
+      const offset = e.clientX - input.anchorPointerX;
+      if (Math.abs(offset) > 105) {
+        input.anchorPointerX = e.clientX - Math.sign(offset) * 105;
+      }
+      input.dragSteer = THREE.MathUtils.clamp(-offset / 78, -1.1, 1.1);
+    };
+
+    const onPointerUp = () => {
+      input.pointerActive = false;
+      input.dragSteer = 0;
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    canvasEl.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
+
+    const onResize = () => {
+      if (!mount) return;
+      const w = mount.clientWidth || window.innerWidth;
+      const h = mount.clientHeight || window.innerHeight;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+    };
+    window.addEventListener('resize', onResize);
+
+    if (!isSoftwareGl) {
+      renderer.compile(scene, camera);
+    }
+
+    const clock = new THREE.Clock();
+    let frameId = 0;
+    let disposed = false;
+
+    const afterDraw = (cb: () => void) => {
+      const gl = renderer.getContext() as WebGL2RenderingContext;
+      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      const poll = () => {
+        if (disposed) return;
+        const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+        if (state === gl.UNSIGNALED) {
+          frameId = window.setTimeout(poll, 5);
+        } else {
+          if (sync) gl.deleteSync(sync);
+          frameId = window.setTimeout(cb, 80);
+        }
+      };
+      frameId = window.setTimeout(poll, 5);
+    };
+
+    const updateTrailMesh = (
+      trail: { geo: THREE.BufferGeometry; pos: Float32Array },
+      isLeft: boolean
+    ) => {
+      const count = trailHistory.length;
+      if (count < 2) return;
+      for (let i = 0; i < trailNodes; i++) {
+        const sample = trailHistory[Math.min(i, count - 1)];
+        const cx = isLeft ? sample.lx : sample.rx;
+        const halfW = 0.08 * (1 - (i / trailNodes) * 0.7);
+        const base = i * 6;
+        trail.pos[base] = cx - halfW;
+        trail.pos[base + 1] = sample.y + 0.05;
+        trail.pos[base + 2] = sample.z;
+        trail.pos[base + 3] = cx + halfW;
+        trail.pos[base + 4] = sample.y + 0.05;
+        trail.pos[base + 5] = sample.z;
+      }
+      trail.geo.attributes.position.needsUpdate = true;
+    };
+
+    const tick = () => {
+      if (disposed) return;
+      const rawDelta = clock.getDelta();
+      const dt = Math.min(rawDelta, 0.05);
+      const elapsedGlobal = clock.elapsedTime;
+      skyDome.uniforms.uTime.value = elapsedGlobal;
+
+      const { phase: curPhase, upgrades: curUpgrades, skinId: curSkinId } = propsRef.current;
+
+      for (let i = 0; i < trackWorld.collectibles.length; i++) {
+        const c = trackWorld.collectibles[i];
+        if (c.collected) continue;
+        if (Math.abs(c.z - sim.z) < 120) {
+          _quat.setFromEuler(
+            new THREE.Euler(c.kind === 'crystal' ? 0.35 : 0, elapsedGlobal * 2.8 + c.id, 0)
+          );
+          _mat4.compose(_vecA.set(c.x, c.y + Math.sin(elapsedGlobal * 3 + c.id) * 0.14, c.z), _quat, _scaleOne);
+          if (c.kind === 'coin') trackWorld.coinInstanced.setMatrixAt(c.meshIndex, _mat4);
+          else trackWorld.crystalInstanced.setMatrixAt(c.meshIndex, _mat4);
+        }
+      }
+      trackWorld.coinInstanced.instanceMatrix.needsUpdate = true;
+      trackWorld.crystalInstanced.instanceMatrix.needsUpdate = true;
+
+      if (curPhase === 'menu' || curPhase === 'finished') {
+        soundEngine.updateCarve(0, 0, false, false, false);
+        streakMat.opacity = 0;
+        sledRig.boosterFlames.forEach((f) => {
+          (f.material as THREE.MeshBasicMaterial).opacity = 0;
+        });
+
+        sim.orbitAngle += dt * 0.36;
+        const cx = trackCenterX(0, trackWorld.curve);
+        const cy = trackElevationY(0, trackWorld.curve);
+        sledRig.root.position.set(cx, cy + 0.02, 0);
+        sledRig.root.rotation.set(cfg.slope, 0, 0);
+        sledRig.bodyGroup.rotation.set(0, 0, 0);
+        sledRig.riderGroup.rotation.z = 0;
+        sledRig.shadowPlane.visible = true;
+
+        sledRig.scarfSegments.forEach((seg, idx) => {
+          seg.position.x = Math.sin(elapsedGlobal * 5 + idx * 0.9) * (0.04 + idx * 0.03);
+          seg.rotation.y = Math.sin(elapsedGlobal * 4 + idx) * 0.14;
+        });
+
+        const camDist = 5.3;
+        camera.position.set(
+          cx + Math.sin(sim.orbitAngle) * camDist,
+          cy + 2.2,
+          Math.cos(sim.orbitAngle) * camDist
+        );
+        camera.lookAt(cx, cy + 0.78, 0);
+        camera.fov = THREE.MathUtils.damp(camera.fov, 54, 4, dt);
+        camera.updateProjectionMatrix();
+
+        sunLight.position.set(cx + 35, cy + 48, 35);
+        sunLight.target.position.set(cx, cy, 0);
+        sunLight.target.updateMatrixWorld();
+
+        headLight.position.set(cx, cy + 0.8, 1.4);
+        headLight.target.position.set(cx, cy - 3.5, 22);
+        headLight.target.updateMatrixWorld();
+      } else if (curPhase === 'racing') {
+        if (sim.countdownTimer > 0) {
+          sim.countdownTimer -= dt;
+          const sec = Math.ceil(sim.countdownTimer);
+          if (sec < sim.lastBeepSec && sec >= 1) {
+            sim.lastBeepSec = sec;
+            soundEngine.playCountdown(false);
+            hapticImpact('light');
+          }
+          if (sim.countdownTimer <= 0) {
+            soundEngine.playCountdown(true);
+            hapticImpact('medium');
+            setBanner('ВПЕРЁД!', 1.0);
+          }
+        }
+
+        const isActive = sim.countdownTimer <= 0 && !sim.finished;
+        if (isActive) {
+          sim.elapsedTime += dt;
+
+          let targetSteer = 0;
+          if (input.leftKey) targetSteer += 1;
+          if (input.rightKey) targetSteer -= 1;
+          if (input.pointerActive) {
+            targetSteer += input.dragSteer;
+          }
+          input.steerAxis = THREE.MathUtils.damp(
+            input.steerAxis,
+            THREE.MathUtils.clamp(targetSteer, -1, 1),
+            14,
+            dt
+          );
+
+          const skinSpec = SLED_SKINS[curSkinId];
+          const runnerMult = 1 + (curUpgrades.runners - 1) * 0.045 + skinSpec.speedBonus;
+          const edgeGrip = 1 + (curUpgrades.edges - 1) * 0.09;
+
+          const rutOffset = iceRutOffsetX(sim.z, trackWorld.curve);
+          const distFromRut = Math.abs(sim.localX - rutOffset);
+          const onIceRut = !sim.airborne && distFromRut <= 2.2;
+
+          if (onIceRut) {
+            sim.iceRutStreakSec += dt;
+            if (sim.iceRutStreakSec >= 2.2) {
+              sim.iceRutStreakSec = 0;
+              bumpCombo();
+              sim.frostEarned += 10 * sim.comboCount;
+            }
+          } else {
+            sim.iceRutStreakSec = 0;
+          }
+
+          if (onIceRut && !sim.wasOnIceRut) {
+            hapticImpact('light');
+          }
+          sim.wasOnIceRut = onIceRut;
+
+          if (sim.comboDecayTimer > 0 && !onIceRut) {
+            sim.comboDecayTimer -= dt;
+            if (sim.comboDecayTimer <= 0 && sim.comboCount > 1) {
+              sim.comboCount = 1;
+            }
+          }
+
+          let inSlipstream = false;
+          let slipTarget: string | null = null;
+          let aheadCount = 0;
+          let leadGhostZ = 0;
+
+          ghostRigs.forEach((g) => {
+            const sample = sampleGhostAtTime(g.ghost, sim.elapsedTime);
+            if (sample.z > leadGhostZ) leadGhostZ = sample.z;
+
+            const gcx = trackCenterX(sample.z, trackWorld.curve);
+            const gWorldX = gcx + sample.x;
+            const gGroundY =
+              trackElevationY(sample.z, trackWorld.curve) +
+              Math.pow(Math.abs(sample.x) / TRACK_HALF_WIDTH, 2.4) * 1.95;
+
+            g.rig.root.position.set(gWorldX, gGroundY + 0.04, sample.z);
+            g.rig.root.rotation.set(cfg.slope, 0, sample.roll);
+
+            const dz = sample.z - sim.z;
+            if (dz > 0) aheadCount++;
+
+            if (dz > 3.5 && dz < 26 && Math.abs(sample.x - sim.localX) < 2.8) {
+              inSlipstream = true;
+              slipTarget = g.ghost.racerName;
+            }
+
+            if (!g.passed && sim.z > sample.z + 2 && sim.z > 80) {
+              g.passed = true;
+              sim.overtakes += 1;
+              bumpCombo();
+              const bonus = 35 * sim.comboCount;
+              sim.frostEarned += bonus;
+              setBanner(`ОБГОН: ${g.ghost.racerName} +${bonus} FROST`);
+              soundEngine.playOvertake();
+              hapticNotify('success');
+            }
+          });
+
+          if (inSlipstream && !sim.wasInSlipstream) {
+            soundEngine.playSlipstream();
+            hapticImpact('light');
+          }
+          sim.wasInSlipstream = inSlipstream;
+
+          if (sim.nitroTimer > 0) sim.nitroTimer = Math.max(0, sim.nitroTimer - dt);
+          if (sim.landingBoostTimer > 0) sim.landingBoostTimer = Math.max(0, sim.landingBoostTimer - dt);
+          if (sim.crashStunTimer > 0) sim.crashStunTimer = Math.max(0, sim.crashStunTimer - dt);
+          sim.camShake = THREE.MathUtils.damp(sim.camShake, 0, 8, dt);
+          sim.camBounceY = THREE.MathUtils.damp(sim.camBounceY, 0, 10, dt);
+
+          const slopeSpeedBonus = trackId === 'peak' ? 1.07 : trackId === 'aurora' ? 1.03 : 1.0;
+          const baseCruise = 54 * runnerMult * slopeSpeedBonus;
+          let targetSpeed = baseCruise;
+          if (onIceRut) {
+            targetSpeed *= 1.28;
+            sim.iceRutMeters += sim.speed * dt;
+            sim.nitroCharge = Math.min(100, sim.nitroCharge + dt * 11);
+          }
+          if (inSlipstream) {
+            targetSpeed *= 1.2;
+            sim.nitroCharge = Math.min(100, sim.nitroCharge + dt * 18);
+          }
+          if (sim.nitroTimer > 0) {
+            targetSpeed *= 1.32;
+          }
+          if (sim.landingBoostTimer > 0) {
+            targetSpeed *= 1.22;
+          }
+          if (sim.crashStunTimer > 0) {
+            targetSpeed *= 0.48;
+          }
+          if (Math.abs(sim.localX) > TRACK_HALF_WIDTH - 1.5) {
+            targetSpeed *= 0.78;
+          }
+
+          const accelRate = onIceRut ? 4.4 : 2.8;
+          sim.speed = THREE.MathUtils.damp(sim.speed, targetSpeed, accelRate, dt);
+          sim.z += sim.speed * dt;
+
+          const speedKmh = Math.round(sim.speed * 2.15);
+          if (speedKmh > sim.maxSpeedKmh) sim.maxSpeedKmh = speedKmh;
+
+          const steerAuthority = (onIceRut ? 18.5 : 22.5) * edgeGrip;
+          const lateralDrag = onIceRut ? 4.2 : 6.8;
+          const targetVx = input.steerAxis * steerAuthority;
+          sim.vx = THREE.MathUtils.damp(sim.vx, targetVx, lateralDrag, dt);
+          sim.localX += sim.vx * dt;
+
+          if (sim.localX > TRACK_HALF_WIDTH) {
+            sim.localX = TRACK_HALF_WIDTH;
+            sim.vx = -Math.abs(sim.vx) * 0.4;
+          } else if (sim.localX < -TRACK_HALF_WIDTH) {
+            sim.localX = -TRACK_HALF_WIDTH;
+            sim.vx = Math.abs(sim.vx) * 0.4;
+          }
+
+          const worldCenter = trackCenterX(sim.z, trackWorld.curve);
+          const worldX = worldCenter + sim.localX;
+          const groundY =
+            trackElevationY(sim.z, trackWorld.curve) +
+            Math.pow(Math.abs(sim.localX) / TRACK_HALF_WIDTH, 2.4) * 1.95;
+
+          if (!sim.airborne) {
+            for (let i = 0; i < trackWorld.ramps.length; i++) {
+              const ramp = trackWorld.ramps[i];
+              if (
+                Math.abs(sim.z - ramp.z) < ramp.length * 0.45 &&
+                Math.abs(worldX - ramp.x) < ramp.width * 0.52
+              ) {
+                sim.airborne = true;
+                sim.vy = 12.2 + sim.speed * 0.14;
+                sim.flipProgress = 0;
+                sim.flipsTarget = 0;
+                sim.flipsDoneThisJump = 0;
+                soundEngine.playJump();
+                hapticImpact('medium');
+                setBanner('ПРЫЖОК! ЖМИ ТРЮК ×2');
+                break;
+              }
+            }
+          }
+
+          if (sim.airborne) {
+            sim.vy -= 26.0 * dt;
+            sim.y += sim.vy * dt;
+            if (sim.flipProgress < sim.flipsTarget) {
+              sim.flipProgress = Math.min(sim.flipsTarget, sim.flipProgress + dt * 2.6);
+            }
+            if (sim.y <= groundY) {
+              sim.y = groundY;
+              sim.airborne = false;
+              sim.vy = 0;
+              if (sim.flipsDoneThisJump > 0) {
+                sim.landingBoostTimer = 1.05;
+                sim.camShake = 0.16;
+                soundEngine.playLandingBoost();
+                setBanner('ИДЕАЛЬНОЕ ПРИЗЕМЛЕНИЕ · РАЗГОН!');
+              }
+              sim.flipProgress = 0;
+              sim.flipsTarget = 0;
+              sim.flipsDoneThisJump = 0;
+              sim.camBounceY = -0.35;
+              hapticImpact('light');
+            }
+          } else {
+            sim.y = groundY;
+          }
+
+          if (!sim.airborne) {
+            for (let i = 0; i < trackWorld.rocks.length; i++) {
+              const rock = trackWorld.rocks[i];
+              if (rock.hit) continue;
+              const dz = Math.abs(sim.z - rock.z);
+              const dx = Math.abs(worldX - rock.x);
+              if (dz < 1.65 && dx < rock.radius + 0.6) {
+                rock.hit = true;
+                sim.crashStunTimer = 0.75;
+                sim.speed *= 0.48;
+                sim.nitroTimer = 0;
+                sim.comboCount = 1;
+                sim.camShake = 0.45;
+                setBanner('УДАР О ВАЛУН · КОМБО СБРОШЕНО');
+                soundEngine.playCrash();
+                hapticNotify('error');
+                break;
+              } else if (!rock.nearMissed && sim.z > rock.z + 1.8 && sim.z - rock.z < 5 && dx < rock.radius + 1.6) {
+                rock.nearMissed = true;
+                bumpCombo();
+                const bonus = 15 * sim.comboCount;
+                sim.frostEarned += bonus;
+                sim.nitroCharge = Math.min(100, sim.nitroCharge + 10);
+                setBanner(`ВПРИТИРКУ! ×${sim.comboCount} (+${bonus} FROST)`, 1.0);
+                soundEngine.playCoin(sim.comboCount);
+                hapticImpact('light');
+              }
+            }
+          }
+
+          for (let i = 0; i < trackWorld.speedGates.length; i++) {
+            const gate = trackWorld.speedGates[i];
+            if (gate.passed) continue;
+            if (Math.abs(sim.z - gate.z) < 2.2 && Math.abs(worldX - gate.x) < gate.halfWidth) {
+              gate.passed = true;
+              bumpCombo();
+              const bonus = 20 * sim.comboCount;
+              sim.frostEarned += bonus;
+              sim.nitroCharge = Math.min(100, sim.nitroCharge + 22);
+              sim.speed += 6.5;
+              setBanner(`ВОРОТА ×${sim.comboCount} · +${bonus} FROST`, 1.1);
+              soundEngine.playGate(sim.comboCount);
+              hapticImpact('medium');
+            }
+          }
+
+          let collectedChanged = false;
+          for (let i = 0; i < trackWorld.collectibles.length; i++) {
+            const c = trackWorld.collectibles[i];
+            if (c.collected) continue;
+            if (
+              Math.abs(sim.z - c.z) < 2.2 &&
+              Math.abs(worldX - c.x) < 1.85 &&
+              Math.abs(sim.y + 0.8 - c.y) < 2.4
+            ) {
+              c.collected = true;
+              collectedChanged = true;
+              _mat4.compose(_vecA.set(0, -999, 0), _quat.identity(), _scaleZero);
+              if (c.kind === 'coin') {
+                trackWorld.coinInstanced.setMatrixAt(c.meshIndex, _mat4);
+                sim.frostEarned += 12 * sim.comboCount;
+                sim.nitroCharge = Math.min(100, sim.nitroCharge + 8);
+                soundEngine.playCoin(sim.comboCount);
+              } else {
+                trackWorld.crystalInstanced.setMatrixAt(c.meshIndex, _mat4);
+                sim.crystalsEarned += 1;
+                sim.nitroCharge = Math.min(100, sim.nitroCharge + 24);
+                soundEngine.playCrystal();
+              }
+              hapticImpact('light');
+            }
+          }
+          if (collectedChanged) {
+            trackWorld.coinInstanced.instanceMatrix.needsUpdate = true;
+            trackWorld.crystalInstanced.instanceMatrix.needsUpdate = true;
+          }
+
+          if (sim.elapsedTime >= sim.nextSampleTime) {
+            sim.nextSampleTime += 0.25;
+            sim.samples.push({
+              t: sim.elapsedTime,
+              z: sim.z,
+              x: sim.localX,
+              roll: sim.roll,
+            });
+          }
+
+          const slopeAhead = trackElevationY(sim.z + 2, trackWorld.curve);
+          const slopeBehind = trackElevationY(sim.z - 2, trackWorld.curve);
+          const terrainPitch = Math.atan2(slopeBehind - slopeAhead, 4);
+          const airPitch = sim.airborne ? -sim.vy * 0.025 : 0;
+
+          sim.roll = THREE.MathUtils.damp(sim.roll, -sim.vx * 0.03, 10, dt);
+          sledRig.root.position.set(worldX, sim.y + 0.02, sim.z);
+          sledRig.root.rotation.set(terrainPitch + airPitch, 0, sim.roll);
+
+          sledRig.riderGroup.rotation.z = THREE.MathUtils.damp(
+            sledRig.riderGroup.rotation.z,
+            -sim.vx * 0.024,
+            10,
+            dt
+          );
+
+          const flipAngle = sim.flipProgress * Math.PI * 2;
+          sledRig.bodyGroup.rotation.set(flipAngle, 0, 0);
+
+          const heightAboveGround = Math.max(0, sim.y - groundY);
+          sledRig.shadowPlane.visible = heightAboveGround < 3.5;
+          (sledRig.shadowPlane.material as THREE.MeshBasicMaterial).opacity = Math.max(
+            0,
+            0.6 - heightAboveGround * 0.16
+          );
+
+          if (!sim.airborne) {
+            trailHistory.unshift({
+              lx: worldX - 0.48,
+              rx: worldX + 0.48,
+              y: sim.y,
+              z: sim.z - 1.1,
+            });
+            if (trailHistory.length > trailNodes) trailHistory.pop();
+            updateTrailMesh(leftTrail, true);
+            updateTrailMesh(rightTrail, false);
+          }
+
+          const speedNorm = THREE.MathUtils.clamp(sim.speed / 68, 0, 1);
+          sledRig.scarfSegments.forEach((seg, idx) => {
+            seg.position.x = Math.sin(elapsedGlobal * (12 + speedNorm * 14) + idx * 0.9) * (0.06 + idx * 0.05);
+          });
+          const boostHot = sim.nitroTimer > 0 || sim.landingBoostTimer > 0;
+          sledRig.boosterGlows.forEach((g) => {
+            const mat = g.material as THREE.MeshStandardMaterial;
+            mat.emissiveIntensity = boostHot ? 3.5 : 0.45 + speedNorm * 0.7;
+            g.scale.setScalar(boostHot ? 1.7 : 1.0);
+          });
+          sledRig.boosterFlames.forEach((f, idx) => {
+            const fMat = f.material as THREE.MeshBasicMaterial;
+            if (boostHot) {
+              fMat.opacity = 0.72 + Math.sin(elapsedGlobal * 42 + idx) * 0.18;
+              f.scale.set(1, 1, 0.9 + Math.sin(elapsedGlobal * 50) * 0.25);
+            } else {
+              fMat.opacity = THREE.MathUtils.damp(fMat.opacity, 0, 14, dt);
+            }
+          });
+
+          // Ice-rut sparks
+          for (let i = 0; i < sparkCount; i++) {
+            sparkLife[i] -= dt * 3.5;
+            if (sparkLife[i] <= 0 && onIceRut && sim.speed > 45) {
+              sparkLife[i] = 0.35 + Math.random() * 0.3;
+              const side = i % 2 === 0 ? -0.45 : 0.45;
+              sparkPos[i * 3] = worldX + side;
+              sparkPos[i * 3 + 1] = sim.y + 0.14;
+              sparkPos[i * 3 + 2] = sim.z - 0.8;
+              sparkVel[i * 3] = (Math.random() - 0.5) * 4.5;
+              sparkVel[i * 3 + 1] = 2.2 + Math.random() * 3.2;
+              sparkVel[i * 3 + 2] = -sim.speed * 0.3;
+            } else if (sparkLife[i] > 0) {
+              sparkPos[i * 3] += sparkVel[i * 3] * dt;
+              sparkPos[i * 3 + 1] += sparkVel[i * 3 + 1] * dt;
+              sparkPos[i * 3 + 2] += sparkVel[i * 3 + 2] * dt;
+              sparkVel[i * 3 + 1] -= 11 * dt;
+            } else {
+              sparkPos[i * 3 + 1] = -9999;
+            }
+          }
+          sparkGeo.attributes.position.needsUpdate = true;
+
+          // Speed wind streaks
+          const showStreaks = boostHot || inSlipstream || onIceRut || speedKmh > 110;
+          streakMat.opacity = THREE.MathUtils.damp(
+            streakMat.opacity,
+            showStreaks ? (boostHot ? 0.55 : 0.28) : 0,
+            8,
+            dt
+          );
+          for (let i = 0; i < streakCount; i++) {
+            streakOffsets[i * 3 + 2] -= dt * (sim.speed * 1.45);
+            if (streakOffsets[i * 3 + 2] < -4) {
+              streakOffsets[i * 3 + 2] = 22 + Math.random() * 10;
+            }
+            const sx = camera.position.x + streakOffsets[i * 3];
+            const sy = camera.position.y - 1.5 + streakOffsets[i * 3 + 1];
+            const sz = camera.position.z + streakOffsets[i * 3 + 2];
+            const len = 1.6 + speedNorm * 2.5;
+            const b = i * 6;
+            streakPos[b] = sx;
+            streakPos[b + 1] = sy;
+            streakPos[b + 2] = sz;
+            streakPos[b + 3] = sx;
+            streakPos[b + 4] = sy;
+            streakPos[b + 5] = sz - len;
+          }
+          streakGeo.attributes.position.needsUpdate = true;
+
+          // Snow spray behind sled
+          for (let i = 0; i < sprayCount; i++) {
+            sprayLife[i] -= dt * 2.4;
+            if (sprayLife[i] <= 0 && !sim.airborne && sim.speed > 8) {
+              sprayLife[i] = 0.5 + Math.random() * 0.5;
+              const side = i % 2 === 0 ? -0.5 : 0.5;
+              sprayPos[i * 3] = worldX + side + (Math.random() - 0.5) * 0.4;
+              sprayPos[i * 3 + 1] = sim.y + 0.2;
+              sprayPos[i * 3 + 2] = sim.z - 1.1;
+              sprayVel[i * 3] = (Math.random() - 0.5) * 2.5 - sim.vx * 0.22;
+              sprayVel[i * 3 + 1] = 1.6 + Math.random() * 2.6;
+              sprayVel[i * 3 + 2] = -sim.speed * 0.25;
+            } else {
+              sprayPos[i * 3] += sprayVel[i * 3] * dt;
+              sprayPos[i * 3 + 1] += sprayVel[i * 3 + 1] * dt;
+              sprayPos[i * 3 + 2] += sprayVel[i * 3 + 2] * dt;
+              sprayVel[i * 3 + 1] -= 8.5 * dt;
+            }
+          }
+          sprayGeo.attributes.position.needsUpdate = true;
+
+          soundEngine.updateCarve(
+            speedNorm,
+            Math.abs(input.steerAxis),
+            onIceRut,
+            sim.airborne,
+            true
+          );
+
+          const targetFov = 62 + speedNorm * 8 + (boostHot ? 10 : 0) + (inSlipstream ? 4 : 0);
+          camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 6, dt);
+          camera.updateProjectionMatrix();
+
+          const camBack = 6.5 + (boostHot ? 0.9 : 0);
+          const camUp = 3.15 + sim.camBounceY;
+          const shakeX = sim.camShake > 0.01 ? (Math.random() - 0.5) * sim.camShake : 0;
+          const shakeY = sim.camShake > 0.01 ? (Math.random() - 0.5) * sim.camShake : 0;
+
+          const desiredCamPos = _vecA.set(
+            worldX - sim.vx * 0.08 + shakeX,
+            sim.y + camUp + shakeY,
+            sim.z - camBack
+          );
+          camera.position.lerp(desiredCamPos, 1 - Math.exp(-10 * dt));
+
+          const aheadY = trackElevationY(sim.z + 18, trackWorld.curve);
+          const lookTarget = _vecB.set(
+            trackCenterX(sim.z + 18, trackWorld.curve) * 0.28 + worldX * 0.72,
+            aheadY + 1.85,
+            sim.z + 18
+          );
+          camera.lookAt(lookTarget);
+
+          // Subtle camera banking in high-speed carves
+          sim.camBankRoll = THREE.MathUtils.damp(sim.camBankRoll, -sim.vx * 0.0055, 8, dt);
+          camera.rotateZ(sim.camBankRoll);
+
+          sunLight.position.set(worldX + 35, sim.y + 48, sim.z + 35);
+          sunLight.target.position.set(worldX, sim.y, sim.z + 14);
+          sunLight.target.updateMatrixWorld();
+
+          headLight.position.set(worldX, sim.y + 0.8, sim.z + 1.4);
+          headLight.target.position.set(worldX, aheadY - 0.5, sim.z + 24);
+          headLight.target.updateMatrixWorld();
+
+          if (sim.bannerTimer > 0) {
+            sim.bannerTimer -= dt;
+            if (sim.bannerTimer <= 0) sim.bannerEvent = null;
+          }
+
+          sim.hudTimer += dt;
+          if (sim.hudTimer >= 0.05) {
+            sim.hudTimer = 0;
+            propsRef.current.onTelemetry({
+              speedKmh,
+              distance: Math.min(trackWorld.trackLength, Math.round(sim.z)),
+              totalDistance: trackWorld.trackLength,
+              elapsedTime: sim.elapsedTime,
+              nitroCharge: Math.round(sim.nitroCharge),
+              nitroActive: boostHot,
+              onIceRut,
+              inSlipstream,
+              slipstreamTargetName: slipTarget,
+              airborne: sim.airborne,
+              tricksDone: sim.tricksDone,
+              overtakes: sim.overtakes,
+              frostEarned: sim.frostEarned,
+              crystalsEarned: sim.crystalsEarned,
+              comboCount: sim.comboCount,
+              countdown: Math.max(0, Math.ceil(sim.countdownTimer)),
+              bannerEvent: sim.bannerEvent,
+              rankPosition: 1 + aheadCount,
+              totalRacers: 1 + ghostRigs.length,
+              gapMeters: Math.round(sim.z - leadGhostZ),
+            });
+          }
+
+          if (sim.z >= trackWorld.trackLength && !sim.finished) {
+            sim.finished = true;
+            soundEngine.updateCarve(0, 0, false, false, false);
+            soundEngine.playFinish();
+            hapticNotify('success');
+
+            sim.samples.push({
+              t: sim.elapsedTime,
+              z: trackWorld.trackLength,
+              x: sim.localX,
+              roll: sim.roll,
+            });
+
+            const finishTime = Number(sim.elapsedTime.toFixed(2));
+            const rankPosition = 1 + aheadCount;
+            const rankRewards = [120, 75, 45, 25];
+            const starsPassBonus = propsRef.current.starsPassActive ? 1.5 : 1;
+            const frostBase = Math.round(
+              (sim.frostEarned + (rankRewards[rankPosition - 1] ?? 20)) *
+                cfg.frostMultiplier *
+                starsPassBonus
+            );
+            const squadMult = propsRef.current.squadCount * 0.1;
+            const frostSquadBonus = Math.round(frostBase * squadMult);
+
+            const beatChallenged = ghostRigs.find(
+              (g) => g.ghost.isChallengedFriend && finishTime < g.ghost.finishTime
+            );
+
+            const recordedGhost: GhostRun = {
+              id: `run_${Date.now()}`,
+              racerName: propsRef.current.playerName,
+              handle: propsRef.current.playerHandle,
+              skinId: propsRef.current.skinId,
+              finishTime,
+              seed: propsRef.current.trackSeed,
+              trackId,
+              samples: [...sim.samples],
+            };
+
+            propsRef.current.onFinish({
+              trackId,
+              finishTime,
+              isNewBest:
+                propsRef.current.previousBest === null || finishTime < propsRef.current.previousBest,
+              previousBest: propsRef.current.previousBest,
+              rankPosition,
+              totalRacers: 1 + ghostRigs.length,
+              frostBase,
+              frostSquadBonus,
+              frostTotal: frostBase + frostSquadBonus,
+              crystalsEarned: sim.crystalsEarned,
+              iceRutMeters: Math.round(sim.iceRutMeters),
+              tricksDone: sim.tricksDone,
+              overtakes: sim.overtakes,
+              maxSpeedKmh: sim.maxSpeedKmh,
+              peakCombo: sim.peakCombo,
+              beatFriendName: beatChallenged ? beatChallenged.ghost.racerName : null,
+              recordedGhost,
+            });
+          }
+        } else {
+          const cx = trackCenterX(0, trackWorld.curve);
+          const cy = trackElevationY(0, trackWorld.curve);
+          sledRig.root.position.set(cx, cy + 0.02, 0);
+          sledRig.root.rotation.set(cfg.slope, 0, 0);
+          camera.position.set(cx, cy + 3.15, -6.5);
+          camera.lookAt(cx, cy + 0.6, 16);
+
+          ghostRigs.forEach((g, idx) => {
+            g.rig.root.position.set(cx + (idx - 1) * 2.4, cy + 0.04, 1.5 + idx * 0.8);
+            g.rig.root.rotation.set(cfg.slope, 0, 0);
+          });
+
+          propsRef.current.onTelemetry({
+            speedKmh: 0,
+            distance: 0,
+            totalDistance: trackWorld.trackLength,
+            elapsedTime: 0,
+            nitroCharge: 45,
+            nitroActive: false,
+            onIceRut: false,
+            inSlipstream: false,
+            slipstreamTargetName: null,
+            airborne: false,
+            tricksDone: 0,
+            overtakes: 0,
+            frostEarned: 0,
+            crystalsEarned: 0,
+            comboCount: 1,
+            countdown: Math.max(0, Math.ceil(sim.countdownTimer)),
+            bannerEvent: null,
+            rankPosition: 1,
+            totalRacers: 1 + ghostRigs.length,
+            gapMeters: 0,
+          });
+        }
+      }
+
+      skyDome.mesh.position.copy(camera.position);
+
+      for (let i = 0; i < particleCount; i++) {
+        pOffsets[i * 3 + 1] -= dt * 3.8;
+        if (pOffsets[i * 3 + 1] < -2) pOffsets[i * 3 + 1] = 15;
+        pPositions[i * 3] = camera.position.x + pOffsets[i * 3];
+        pPositions[i * 3 + 1] = camera.position.y - 3 + pOffsets[i * 3 + 1];
+        pPositions[i * 3 + 2] = camera.position.z + pOffsets[i * 3 + 2];
+      }
+      pGeo.attributes.position.needsUpdate = true;
+
+      renderer.render(scene, camera);
+
+      if (isSoftwareGl) {
+        afterDraw(tick);
+      } else {
+        frameId = requestAnimationFrame(tick);
+      }
+    };
+
+    if (isSoftwareGl) {
+      afterDraw(tick);
+    } else {
+      frameId = requestAnimationFrame(tick);
+    }
+
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(frameId);
+      clearTimeout(frameId);
+      soundEngine.updateCarve(0, 0, false, false, false);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      canvasEl.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+      window.removeEventListener('resize', onResize);
+
+      skyDome.dispose();
+      sledRig.dispose();
+      ghostRigs.forEach((g) => g.rig.dispose());
+      trackWorld.dispose();
+      leftTrail.geo.dispose();
+      leftTrail.mat.dispose();
+      rightTrail.geo.dispose();
+      rightTrail.mat.dispose();
+      streakGeo.dispose();
+      streakMat.dispose();
+      sparkGeo.dispose();
+      sparkMat.dispose();
+      pGeo.dispose();
+      pMat.dispose();
+      sprayGeo.dispose();
+      sprayMat.dispose();
+      snowSpriteTex.dispose();
+      envTex.dispose();
+      renderer.dispose();
+      if (canvasEl.parentNode === mount) {
+        mount.removeChild(canvasEl);
+      }
+    };
+  }, [trackSeed, trackId]);
+
+  return (
+    <div
+      ref={containerRef}
+      className="absolute inset-0 w-full h-full overflow-hidden touch-none cursor-grab active:cursor-grabbing"
+      aria-label="3D трасса спуска на санях"
+    />
+  );
+};

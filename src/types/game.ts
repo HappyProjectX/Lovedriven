@@ -1,0 +1,164 @@
+export type SledSkinId = 'classic_wood' | 'arctic_carbon' | 'olympic_gold' | 'cyber_skiff';
+export type TrackModeId = 'glacier' | 'aurora' | 'peak';
+
+export interface TrackConfig {
+  id: TrackModeId;
+  name: string;
+  subtitle: string;
+  length: number;
+  slope: number;
+  rockCount: number;
+  rampSpacing: number;
+  frostMultiplier: number;
+  difficultyLabel: string;
+  fogColor: number;
+  fogDensity: number;
+  sunColor: number;
+  sunIntensity: number;
+  hemiSky: number;
+  hemiGround: number;
+  snowCenterColor: number;
+  snowBankColor: number;
+  snowRidgeColor: number;
+  skyMode: 0 | 1 | 2;
+}
+
+export interface SledSkin {
+  id: SledSkinId;
+  name: string;
+  subtitle: string;
+  priceFrost: number;
+  priceStars?: number;
+  hullColor: number;
+  accentColor: number;
+  runnerColor: number;
+  parkaColor: number;
+  scarfColor: number;
+  hullRoughness: number;
+  hullMetalness: number;
+  bonusLabel: string;
+  speedBonus: number;
+}
+
+export interface UpgradeLevels {
+  runners: number;
+  edges: number;
+  booster: number;
+}
+
+export interface GhostSample {
+  t: number;
+  z: number;
+  x: number;
+  roll: number;
+}
+
+export interface GhostRun {
+  id: string;
+  racerName: string;
+  handle: string;
+  skinId: SledSkinId;
+  finishTime: number;
+  seed: string;
+  trackId?: TrackModeId;
+  isChallengedFriend?: boolean;
+  samples: GhostSample[];
+}
+
+export interface QuestItem {
+  id: string;
+  title: string;
+  target: number;
+  progress: number;
+  rewardFrost: number;
+  rewardCrystals: number;
+  claimed: boolean;
+  type: 'ice_meters' | 'tricks' | 'overtakes' | 'races' | 'share';
+}
+
+export interface SquadMember {
+  id: string;
+  name: string;
+  handle: string;
+  bestTime: number | null;
+  earnedForYou: number;
+  joinedToday: boolean;
+}
+
+export interface LeaderboardEntry {
+  id: string;
+  name: string;
+  handle: string;
+  bestTime: number;
+  skinId: SledSkinId;
+  isPlayer?: boolean;
+  isFriend?: boolean;
+  prizeHint?: string;
+}
+
+export interface LiveTelemetry {
+  speedKmh: number;
+  distance: number;
+  totalDistance: number;
+  elapsedTime: number;
+  nitroCharge: number;
+  nitroActive: boolean;
+  onIceRut: boolean;
+  inSlipstream: boolean;
+  slipstreamTargetName: string | null;
+  airborne: boolean;
+  tricksDone: number;
+  overtakes: number;
+  frostEarned: number;
+  crystalsEarned: number;
+  comboCount: number;
+  countdown: number;
+  bannerEvent: string | null;
+  rankPosition: number;
+  totalRacers: number;
+  gapMeters: number; // positive = ahead of 1st ghost, negative = behind 1st ghost
+}
+
+export interface RunSummary {
+  trackId: TrackModeId;
+  finishTime: number;
+  isNewBest: boolean;
+  previousBest: number | null;
+  rankPosition: number;
+  totalRacers: number;
+  frostBase: number;
+  frostSquadBonus: number;
+  frostTotal: number;
+  crystalsEarned: number;
+  iceRutMeters: number;
+  tricksDone: number;
+  overtakes: number;
+  maxSpeedKmh: number;
+  peakCombo: number;
+  beatFriendName: string | null;
+  recordedGhost: GhostRun;
+}
+
+export interface PlayerProfile {
+  id: string;
+  name: string;
+  handle: string;
+  frostBalance: number;
+  crystalsBalance: number;
+  starsPassActive: boolean;
+  bestTime: number | null;
+  bestTimes: Record<TrackModeId, number | null>;
+  selectedTrack: TrackModeId;
+  bestGhost: GhostRun | null;
+  totalRuns: number;
+  selectedSkin: SledSkinId;
+  unlockedSkins: SledSkinId[];
+  upgrades: UpgradeLevels;
+  quests: QuestItem[];
+  squad: SquadMember[];
+  ticketsLeft: number;
+  muted: boolean;
+}
+
+export type GamePhase = 'menu' | 'racing' | 'finished';
+export type ActiveTab = 'race' | 'garage' | 'league' | 'squad';

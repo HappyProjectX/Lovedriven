@@ -1,0 +1,201 @@
+class SoundEngine {
+  private ctx: AudioContext | null = null;
+  private muted = false;
+  private snowGain: GainNode | null = null;
+  private snowFilter: BiquadFilterNode | null = null;
+  private iceOsc: OscillatorNode | null = null;
+  private iceGain: GainNode | null = null;
+  private loopActive = false;
+
+  public setMuted(muted: boolean) {
+    this.muted = muted;
+    if (muted && this.ctx) {
+      if (this.snowGain) this.snowGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.05);
+      if (this.iceGain) this.iceGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.05);
+    }
+  }
+
+  public isMuted(): boolean {
+    return this.muted;
+  }
+
+  public unlock() {
+    if (!this.ctx && typeof window !== 'undefined') {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        this.ctx = new AudioCtx();
+      }
+    }
+    if (this.ctx && this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
+    }
+    if (this.ctx && !this.loopActive) {
+      this.initContinuousCarve();
+    }
+  }
+
+  private initContinuousCarve() {
+    if (!this.ctx || this.loopActive) return;
+    try {
+      const bufferSize = this.ctx.sampleRate * 2;
+      const noiseBuffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
+      const output = noiseBuffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        output[i] = Math.random() * 2 - 1;
+      }
+
+      const whiteNoise = this.ctx.createBufferSource();
+      whiteNoise.buffer = noiseBuffer;
+      whiteNoise.loop = true;
+
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.value = 900;
+      filter.Q.value = 1.4;
+
+      const gain = this.ctx.createGain();
+      gain.gain.value = 0;
+
+      whiteNoise.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.ctx.destination);
+      whiteNoise.start();
+
+      const iceOsc = this.ctx.createOscillator();
+      iceOsc.type = 'triangle';
+      iceOsc.frequency.value = 180;
+      const iceGain = this.ctx.createGain();
+      iceGain.gain.value = 0;
+      iceOsc.connect(iceGain);
+      iceGain.connect(this.ctx.destination);
+      iceOsc.start();
+
+      this.snowFilter = filter;
+      this.snowGain = gain;
+      this.iceOsc = iceOsc;
+      this.iceGain = iceGain;
+      this.loopActive = true;
+    } catch {
+      // AudioContext unavailable
+    }
+  }
+
+  public updateCarve(speedNorm: number, steerAbs: number, onIce: boolean, airborne: boolean, racing: boolean) {
+    if (!this.ctx || !this.snowGain || !this.snowFilter || !this.iceGain || !this.iceOsc) return;
+    const now = this.ctx.currentTime;
+    if (this.muted || !racing || airborne) {
+      this.snowGain.gain.setTargetAtTime(0, now, 0.06);
+      this.iceGain.gain.setTargetAtTime(0, now, 0.06);
+      return;
+    }
+    const targetVol = Math.min(0.12, 0.02 + speedNorm * 0.055 + steerAbs * 0.05);
+    const targetFreq = onIce ? 2200 + speedNorm * 1450 : 750 + steerAbs * 920 + speedNorm * 450;
+    this.snowGain.gain.setTargetAtTime(targetVol, now, 0.05);
+    this.snowFilter.frequency.setTargetAtTime(targetFreq, now, 0.05);
+
+    if (onIce) {
+      this.iceOsc.frequency.setTargetAtTime(165 + speedNorm * 190, now, 0.06);
+      this.iceGain.gain.setTargetAtTime(0.036, now, 0.06);
+    } else {
+      this.iceGain.gain.setTargetAtTime(0, now, 0.06);
+    }
+  }
+
+  private playTone(
+    freqStart: number,
+    freqEnd: number,
+    duration: number,
+    type: OscillatorType = 'sine',
+    volume = 0.14
+  ) {
+    if (this.muted) return;
+    this.unlock();
+    if (!this.ctx) return;
+
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freqStart, now);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(20, freqEnd), now + duration);
+
+    gain.gain.setValueAtTime(volume, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+
+    osc.connect(gain);
+    gain.connect(this.ctx.destination);
+    osc.start(now);
+    osc.stop(now + duration);
+  }
+
+  public playClick() {
+    this.playTone(540, 720, 0.05, 'triangle', 0.07);
+  }
+
+  public playCountdown(go: boolean) {
+    if (go) {
+      this.playTone(587, 880, 0.24, 'triangle', 0.18);
+    } else {
+      this.playTone(440, 440, 0.11, 'sine', 0.12);
+    }
+  }
+
+  public playCoin(combo = 1) {
+    const pitchMult = 1 + Math.min(8, combo - 1) * 0.06;
+    this.playTone(880 * pitchMult, 1320 * pitchMult, 0.12, 'sine', 0.12);
+  }
+
+  public playCrystal() {
+    this.playTone(1046, 1568, 0.18, 'triangle', 0.14);
+  }
+
+  public playGate(combo = 1) {
+    const base = 523 * (1 + Math.min(6, combo - 1) * 0.08);
+    this.playTone(base, base * 1.5, 0.18, 'triangle', 0.15);
+  }
+
+  public playJump() {
+    this.playTone(220, 480, 0.2, 'sine', 0.13);
+  }
+
+  public playTrick(doubleFlip = false) {
+    this.playTone(660, 1180, 0.16, 'triangle', 0.15);
+    setTimeout(() => this.playTone(990, 1480, 0.16, 'sine', 0.12), 70);
+    if (doubleFlip) {
+      setTimeout(() => this.playTone(1320, 1980, 0.18, 'triangle', 0.14), 140);
+    }
+  }
+
+  public playLandingBoost() {
+    this.playTone(280, 620, 0.22, 'triangle', 0.14);
+  }
+
+  public playSlipstream() {
+    this.playTone(340, 680, 0.25, 'sine', 0.1);
+  }
+
+  public playOvertake() {
+    this.playTone(523, 784, 0.14, 'triangle', 0.14);
+    setTimeout(() => this.playTone(784, 1046, 0.2, 'triangle', 0.14), 90);
+  }
+
+  public playBoost() {
+    this.playTone(130, 58, 0.28, 'sine', 0.22); // bass punch
+    this.playTone(180, 560, 0.36, 'sawtooth', 0.09);
+  }
+
+  public playCrash() {
+    this.playTone(150, 45, 0.26, 'sawtooth', 0.2);
+  }
+
+  public playFinish() {
+    const notes = [523.25, 659.25, 783.99, 1046.5];
+    notes.forEach((n, idx) => {
+      setTimeout(() => this.playTone(n, n * 1.02, 0.22, 'triangle', 0.14), idx * 95);
+    });
+  }
+}
+
+export const soundEngine = new SoundEngine();
