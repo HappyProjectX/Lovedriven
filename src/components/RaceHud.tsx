@@ -1,29 +1,47 @@
 import React from 'react';
-import { Flame, RotateCw, Volume2, VolumeX, X, Zap } from 'lucide-react';
+import { Flame, RotateCw, Snowflake, Volume2, VolumeX, X, Zap } from 'lucide-react';
 import { LiveTelemetry } from '../types/game';
 
 interface RaceHudProps {
   telemetry: LiveTelemetry;
   muted: boolean;
+  rivalEmote: { fromName: string; emoji: string } | null;
   onToggleMute: () => void;
   onTriggerAction: () => void;
+  onTriggerWave: () => void;
+  onSendEmote: (emoji: string) => void;
   onAbortRace: () => void;
 }
 
 export const RaceHud: React.FC<RaceHudProps> = ({
   telemetry,
   muted,
+  rivalEmote,
   onToggleMute,
   onTriggerAction,
+  onTriggerWave,
+  onSendEmote,
   onAbortRace,
 }) => {
   const progressPct = Math.min(100, (telemetry.distance / telemetry.totalDistance) * 100);
   const canBoost = telemetry.nitroCharge >= 35 && !telemetry.nitroActive;
   const actionReady = telemetry.airborne || canBoost;
+  const waveReady = telemetry.waveCharge >= 100;
   const aheadLeader = telemetry.gapMeters >= 0;
 
   return (
-    <div className="pointer-events-none absolute inset-0 z-20 flex flex-col justify-between p-4 sm:p-6">
+    <div className="pointer-events-none absolute inset-0 z-20 flex flex-col justify-between p-4 sm:p-6 tg-safe-top tg-safe-bottom">
+      {/* Incoming Frost Wave edge flash */}
+      {telemetry.incomingWaveFlash > 0 && (
+        <div
+          className="pointer-events-none absolute inset-0 border-4 border-cyan-300/70 transition-opacity"
+          style={{
+            opacity: telemetry.incomingWaveFlash * 0.75,
+            boxShadow: 'inset 0 0 64px rgba(34, 211, 238, 0.55)',
+          }}
+        />
+      )}
+
       {/* Top Row: Compact Telemetry */}
       <div className="flex items-start justify-between gap-3">
         {/* Left: Timer, Rank, Gap & Distance */}
@@ -52,6 +70,17 @@ export const RaceHud: React.FC<RaceHudProps> = ({
               style={{ transform: `scaleX(${Math.max(0.02, progressPct / 100)})` }}
             />
           </div>
+          <div
+            className={`mt-1 text-[11px] font-medium truncate ${
+              telemetry.zonePhase === 'canyon'
+                ? 'text-cyan-300'
+                : telemetry.zonePhase === 'village'
+                  ? 'text-amber-300'
+                  : 'text-slate-300'
+            }`}
+          >
+            {telemetry.zoneLabel}
+          </div>
         </div>
 
         {/* Right: Speed, Combo, Earned FROST & Controls */}
@@ -62,7 +91,9 @@ export const RaceHud: React.FC<RaceHudProps> = ({
             </div>
             <div className="mt-1 flex items-center justify-end gap-2 text-xs font-mono-num">
               {telemetry.comboCount > 1 && (
-                <span className="font-bold text-sky-300">×{telemetry.comboCount}</span>
+                <span className={`font-bold ${telemetry.feverMode ? 'text-amber-300' : 'text-sky-300'}`}>
+                  ×{telemetry.comboCount}
+                </span>
               )}
               <span className="text-amber-400">+{telemetry.frostEarned} FROST</span>
             </div>
@@ -93,7 +124,7 @@ export const RaceHud: React.FC<RaceHudProps> = ({
         {telemetry.countdown > 0 ? (
           <div className="rounded-3xl bg-slate-950/85 border border-white/15 px-10 py-6">
             <div className="text-xs font-medium text-sky-300 tracking-wide">
-              Старт спуска через
+              {telemetry.isOnlineDuel ? 'Живая дуэль · Старт через' : 'Старт спуска через'}
             </div>
             <div className="font-display text-7xl font-extrabold text-white mt-1 tabular-nums">
               {telemetry.countdown}
@@ -101,13 +132,24 @@ export const RaceHud: React.FC<RaceHudProps> = ({
           </div>
         ) : (
           <div className="flex flex-col items-center gap-2">
+            {rivalEmote && (
+              <div className="rounded-xl bg-sky-500/90 px-3.5 py-1 text-xs font-bold text-slate-950 shadow-lg">
+                {rivalEmote.emoji} {rivalEmote.fromName}
+              </div>
+            )}
+
             {telemetry.bannerEvent && (
               <div className="rounded-xl bg-slate-950/90 border border-sky-400/40 px-4 py-1.5 text-sm font-display font-bold text-white shadow-lg">
                 {telemetry.bannerEvent}
               </div>
             )}
 
-            <div className="flex flex-wrap items-center justify-center gap-3 text-xs font-semibold">
+            <div className="flex flex-wrap items-center justify-center gap-2.5 text-xs font-semibold">
+              {telemetry.feverMode && (
+                <span className="rounded-lg bg-amber-400 text-slate-950 px-3 py-1 whitespace-nowrap font-bold">
+                  Абсолютный Драйв ×5
+                </span>
+              )}
               {telemetry.onIceRut && (
                 <span className="rounded-lg bg-sky-500/90 text-slate-950 px-3 py-1 whitespace-nowrap">
                   Ледяная колея · Разгон ×2
@@ -123,53 +165,87 @@ export const RaceHud: React.FC<RaceHudProps> = ({
         )}
       </div>
 
-      {/* Bottom Row: Nitro Meter & One-Handed Action Trigger */}
-      <div className="flex items-end justify-between gap-4">
-        <div className="pointer-events-auto rounded-2xl bg-slate-950/85 border border-white/10 px-4 py-3 w-48 sm:w-56">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-300">
-            <span className="flex items-center gap-1.5">
-              <Flame className="w-3.5 h-3.5 text-sky-400" />
-              Термо-Нитро
-            </span>
-            <span className="font-mono-num text-white">{telemetry.nitroCharge}%</span>
+      {/* Bottom Row: Nitro Meter, Emotes (in duel), Frost Wave & Nitro/Trick */}
+      <div className="flex items-end justify-between gap-3">
+        <div className="flex flex-col gap-2">
+          {telemetry.isOnlineDuel && telemetry.countdown === 0 && (
+            <div className="pointer-events-auto flex items-center gap-1.5">
+              {['🔥', '❄️', '⚡'].map((emoji) => (
+                <button
+                  key={emoji}
+                  type="button"
+                  onClick={() => onSendEmote(emoji)}
+                  className="min-h-[38px] min-w-[38px] rounded-xl bg-slate-950/85 border border-white/10 text-base hover:bg-slate-800 active:scale-90 transition-transform"
+                  aria-label={`Отправить реакцию ${emoji}`}
+                >
+                  {emoji}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div className="pointer-events-auto rounded-2xl bg-slate-950/85 border border-white/10 px-4 py-3 w-44 sm:w-56">
+            <div className="flex items-center justify-between text-xs font-medium text-slate-300">
+              <span className="flex items-center gap-1.5">
+                <Flame className="w-3.5 h-3.5 text-sky-400" />
+                Термо-Нитро
+              </span>
+              <span className="font-mono-num text-white">{telemetry.nitroCharge}%</span>
+            </div>
+            <div className="mt-2 h-2 w-full rounded-full bg-slate-800 overflow-hidden">
+              <div
+                className={`h-full transition-transform duration-100 origin-left ${
+                  telemetry.nitroActive ? 'bg-amber-400' : canBoost ? 'bg-sky-400' : 'bg-slate-500'
+                }`}
+                style={{ transform: `scaleX(${Math.max(0.02, telemetry.nitroCharge / 100)})` }}
+              />
+            </div>
+            <p className="mt-2 text-[11px] text-slate-400 leading-tight hidden sm:block">
+              Пальцем или A / D · Влетай на турбо-плиты и в колею
+            </p>
           </div>
-          <div className="mt-2 h-2 w-full rounded-full bg-slate-800 overflow-hidden">
-            <div
-              className={`h-full transition-transform duration-100 origin-left ${
-                telemetry.nitroActive ? 'bg-amber-400' : canBoost ? 'bg-sky-400' : 'bg-slate-500'
-              }`}
-              style={{ transform: `scaleX(${Math.max(0.02, telemetry.nitroCharge / 100)})` }}
-            />
-          </div>
-          <p className="mt-2 text-[11px] text-slate-400 leading-tight">
-            Веди пальцем или A / D · Держись в колее для комбо
-          </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onTriggerAction}
-          disabled={!actionReady}
-          className={`pointer-events-auto min-h-[68px] min-w-[138px] px-5 py-3 rounded-2xl font-display font-bold text-sm flex items-center justify-center gap-2 transition-transform active:scale-95 whitespace-nowrap shrink-0 border ${
-            telemetry.airborne
-              ? 'bg-amber-400 text-slate-950 border-amber-200 shadow-lg'
-              : canBoost
-                ? 'bg-sky-400 text-slate-950 border-sky-200 shadow-lg'
-                : 'bg-slate-950/85 text-slate-500 border-white/10'
-          }`}
-        >
-          {telemetry.airborne ? (
-            <>
-              <RotateCw className="w-5 h-5" />
-              Трюк 360°
-            </>
-          ) : (
-            <>
-              <Zap className="w-5 h-5" />
-              {telemetry.nitroActive ? 'Буст активен' : 'Нитро (Пробел)'}
-            </>
-          )}
-        </button>
+        <div className="pointer-events-auto flex items-end gap-2">
+          <button
+            type="button"
+            onClick={onTriggerWave}
+            disabled={!waveReady}
+            className={`min-h-[56px] px-3.5 py-2.5 rounded-2xl font-display font-bold text-xs flex flex-col items-center justify-center gap-0.5 transition-transform active:scale-95 whitespace-nowrap shrink-0 border ${
+              waveReady
+                ? 'bg-cyan-300 text-slate-950 border-white shadow-lg'
+                : 'bg-slate-950/85 text-slate-400 border-white/10'
+            }`}
+          >
+            <Snowflake className="w-4 h-4" />
+            <span>{waveReady ? (telemetry.isOnlineDuel ? 'Волна (E)' : 'Рывок (E)') : `${telemetry.waveCharge}%`}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onTriggerAction}
+            disabled={!actionReady}
+            className={`min-h-[68px] min-w-[128px] sm:min-w-[142px] px-4 py-3 rounded-2xl font-display font-bold text-sm flex items-center justify-center gap-2 transition-transform active:scale-95 whitespace-nowrap shrink-0 border ${
+              telemetry.airborne
+                ? 'bg-amber-400 text-slate-950 border-amber-200 shadow-lg'
+                : canBoost
+                  ? 'bg-sky-400 text-slate-950 border-sky-200 shadow-lg'
+                  : 'bg-slate-950/85 text-slate-500 border-white/10'
+            }`}
+          >
+            {telemetry.airborne ? (
+              <>
+                <RotateCw className="w-5 h-5" />
+                Трюк 360°
+              </>
+            ) : (
+              <>
+                <Zap className="w-5 h-5" />
+                {telemetry.nitroActive ? 'Буст!' : 'Нитро'}
+              </>
+            )}
+          </button>
+        </div>
       </div>
     </div>
   );

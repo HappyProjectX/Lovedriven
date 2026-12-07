@@ -1,7 +1,11 @@
 import * as THREE from 'three';
 import { SLED_SKINS } from '../data/gameData';
 import { SledSkinId } from '../types/game';
-import { createContactShadowTexture, createHullDetailTexture } from './proceduralTextures';
+import {
+  createContactShadowTexture,
+  createHullDetailTexture,
+  createHullNormalTexture,
+} from './proceduralTextures';
 
 export interface SledRig {
   root: THREE.Group;
@@ -23,7 +27,8 @@ export function buildPlayerSled(skinId: SledSkinId, maxAnisotropy: number): Sled
   root.add(bodyGroup);
 
   const hullTex = createHullDetailTexture(skinId, maxAnisotropy);
-  disposables.push(hullTex);
+  const hullNormalTex = createHullNormalTexture(skinId, maxAnisotropy);
+  disposables.push(hullTex, hullNormalTex);
 
   const runnerMat = new THREE.MeshPhysicalMaterial({
     color: skin.runnerColor,
@@ -34,6 +39,8 @@ export function buildPlayerSled(skinId: SledSkinId, maxAnisotropy: number): Sled
   const hullMat = new THREE.MeshPhysicalMaterial({
     color: skin.hullColor,
     map: hullTex,
+    normalMap: hullNormalTex,
+    normalScale: new THREE.Vector2(0.42, 0.42),
     metalness: skin.hullMetalness,
     roughness: skin.hullRoughness,
     clearcoat: 0.95,
@@ -187,6 +194,38 @@ export function buildPlayerSled(skinId: SledSkinId, maxAnisotropy: number): Sled
   noseLed.position.set(0, 0.35, 1.48);
   bodyGroup.add(noseLed);
 
+  // Reinforced front bumper arc + rear brake LED bar + cockpit steering yoke
+  const bumperGeo = new THREE.TorusGeometry(0.32, 0.032, 8, 16, Math.PI);
+  const tailLedGeo = new THREE.BoxGeometry(0.46, 0.045, 0.05);
+  const tailLedMat = new THREE.MeshStandardMaterial({
+    color: 0xf43f5e,
+    emissive: 0xe11d48,
+    emissiveIntensity: 1.15,
+    roughness: 0.2,
+  });
+  const handlePostGeo = new THREE.CylinderGeometry(0.024, 0.028, 0.34, 8);
+  const handleBarGeo = new THREE.CylinderGeometry(0.022, 0.022, 0.56, 8);
+  handleBarGeo.rotateZ(Math.PI / 2);
+  disposables.push(bumperGeo, tailLedGeo, tailLedMat, handlePostGeo, handleBarGeo);
+
+  const bumper = new THREE.Mesh(bumperGeo, darkTrimMat);
+  bumper.position.set(0, 0.28, 1.26);
+  bumper.rotation.x = Math.PI / 2;
+  bodyGroup.add(bumper);
+
+  const tailLed = new THREE.Mesh(tailLedGeo, tailLedMat);
+  tailLed.position.set(0, 0.42, -1.29);
+  bodyGroup.add(tailLed);
+
+  const handlePost = new THREE.Mesh(handlePostGeo, darkTrimMat);
+  handlePost.position.set(0, 0.54, 0.56);
+  handlePost.rotation.x = -0.35;
+  bodyGroup.add(handlePost);
+
+  const handleBar = new THREE.Mesh(handleBarGeo, runnerMat);
+  handleBar.position.set(0, 0.69, 0.49);
+  bodyGroup.add(handleBar);
+
   [-0.49, 0.49].forEach((sx) => {
     const rail = new THREE.Mesh(railGeo, runnerMat);
     rail.position.set(sx, 0.44, -0.15);
@@ -253,6 +292,20 @@ export function buildPlayerSled(skinId: SledSkinId, maxAnisotropy: number): Sled
   visor.position.set(0, 0.75, 0.36);
   visor.rotation.y = -Math.PI / 2;
   riderGroup.add(visor);
+
+  // Helmet aero crest + goggle strap band
+  const crestGeo = new THREE.BoxGeometry(0.06, 0.06, 0.28);
+  const strapGeo = new THREE.TorusGeometry(0.218, 0.018, 6, 18);
+  strapGeo.rotateX(Math.PI / 2);
+  disposables.push(crestGeo, strapGeo);
+
+  const crest = new THREE.Mesh(crestGeo, scarfMat);
+  crest.position.set(0, 0.96, 0.32);
+  riderGroup.add(crest);
+
+  const strap = new THREE.Mesh(strapGeo, darkTrimMat);
+  strap.position.set(0, 0.76, 0.35);
+  riderGroup.add(strap);
 
   [-0.26, 0.26].forEach((ax) => {
     const arm = new THREE.Mesh(armGeo, parkaMat);
@@ -384,3 +437,71 @@ export function buildGhostSled(label: string, isFriend: boolean, colorHex: numbe
     },
   };
 }
+
+export interface OnlineRivalRig {
+  rig: SledRig;
+  setEmote: (emoji: string | null) => void;
+  dispose: () => void;
+}
+
+export function buildOnlineRivalSled(
+  label: string,
+  skinId: SledSkinId,
+  maxAnisotropy: number
+): OnlineRivalRig {
+  const rig = buildPlayerSled(skinId, maxAnisotropy);
+  const disposables: Array<{ dispose: () => void }> = [];
+
+  const canvas = document.createElement('canvas');
+  canvas.width = 300;
+  canvas.height = 72;
+  const ctx = canvas.getContext('2d')!;
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const spriteMat = new THREE.SpriteMaterial({
+    map: tex,
+    transparent: true,
+    depthTest: true,
+  });
+  disposables.push(tex, spriteMat);
+
+  let currentEmote: string | null = null;
+  const drawPlate = (emote: string | null) => {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = 'rgba(14, 165, 233, 0.92)';
+    ctx.beginPath();
+    ctx.roundRect(14, 10, 272, 50, 14);
+    ctx.fill();
+    ctx.strokeStyle = '#e0f2fe';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    ctx.fillStyle = '#060b16';
+    ctx.font = 'bold 23px "Plus Jakarta Sans", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const text = emote ? `${emote} ${label.slice(0, 12)}` : `LIVE · ${label.slice(0, 13)}`;
+    ctx.fillText(text, 150, 36);
+    tex.needsUpdate = true;
+  };
+
+  drawPlate(null);
+  const sprite = new THREE.Sprite(spriteMat);
+  sprite.position.set(0, 2.15, 0);
+  sprite.scale.set(2.8, 0.68, 1);
+  rig.root.add(sprite);
+
+  return {
+    rig,
+    setEmote: (emoji: string | null) => {
+      if (emoji === currentEmote) return;
+      currentEmote = emoji;
+      drawPlate(emoji);
+    },
+    dispose: () => {
+      rig.dispose();
+      disposables.forEach((d) => d.dispose());
+    },
+  };
+}
+

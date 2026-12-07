@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronUp,
   Flag,
+  Swords,
   Trophy,
   Users,
   Volume2,
@@ -16,11 +17,13 @@ import { SledViewport } from './components/SledViewport';
 import {
   SLED_SKINS,
   TRACK_CONFIGS,
+  ZONE_LABELS,
   buildClubGhosts,
   createDefaultProfile,
   getTodaySeed,
   getUpgradeCost,
 } from './data/gameData';
+import { multiplayerClient } from './services/multiplayerClient';
 import {
   ActiveTab,
   GamePhase,
@@ -32,19 +35,22 @@ import {
   TrackModeId,
   UpgradeLevels,
 } from './types/game';
+import { LiveRivalTelemetry, RoomResultEntry, RoomStatePayload } from './types/multiplayer';
 import { soundEngine } from './utils/sound';
 import {
   decodeChallengeToken,
+  fetchShortChallenge,
   getTelegramUserIdentity,
   hapticImpact,
   hapticNotify,
   hapticSelection,
   initTelegramApp,
+  parseLaunchDeepLink,
 } from './utils/telegram';
 
 const STORAGE_KEY = 'ice_chute_tg_profile_v1';
 
-function buildInitialTelemetry(trackId: TrackModeId): LiveTelemetry {
+function buildInitialTelemetry(trackId: TrackModeId, isOnlineDuel = false): LiveTelemetry {
   return {
     speedKmh: 0,
     distance: 0,
@@ -61,24 +67,28 @@ function buildInitialTelemetry(trackId: TrackModeId): LiveTelemetry {
     frostEarned: 0,
     crystalsEarned: 0,
     comboCount: 1,
+    feverMode: false,
+    waveCharge: 35,
+    isOnlineDuel,
+    incomingWaveFlash: 0,
     countdown: 3,
     bannerEvent: null,
     rankPosition: 1,
     totalRacers: 4,
     gapMeters: 0,
+    zonePhase: 'plateau',
+    zoneLabel: ZONE_LABELS.plateau,
   };
 }
 
 export default function App() {
-  const trackSeed = useMemo(() => getTodaySeed(), []);
+  const dailySeed = useMemo(() => getTodaySeed(), []);
   const identity = useMemo(() => getTelegramUserIdentity(), []);
+  const deepLink = useMemo(() => parseLaunchDeepLink(), []);
 
-  const [challengedGhost, setChallengedGhost] = useState<GhostRun | null>(() => {
-    if (typeof window === 'undefined') return null;
-    const params = new URLSearchParams(window.location.search);
-    const token = params.get('challenge');
-    return token ? decodeChallengeToken(token) : null;
-  });
+  const [challengedGhost, setChallengedGhost] = useState<GhostRun | null>(() =>
+    deepLink.challengeToken ? decodeChallengeToken(deepLink.challengeToken) : null
+  );
 
   const [profile, setProfile] = useState<PlayerProfile>(() => {
     const defaults = createDefaultProfile(identity);
@@ -89,13 +99,14 @@ export default function App() {
         return {
           ...defaults,
           ...parsed,
+          id: identity.id,
           bestTimes: {
             ...defaults.bestTimes,
             ...(parsed.bestTimes || {}),
           },
           selectedTrack: challengedGhost?.trackId || parsed.selectedTrack || 'glacier',
           name: identity.isTelegram ? identity.name : parsed.name || identity.name,
-          handle: identity.isTelegram ? identity.handle : parsed.handle || identity.handle,
+          handle: identity.isTelegram ? identity.handle : identity.handle,
         };
       }
     } catch {
@@ -109,7 +120,7 @@ export default function App() {
 
   const [phase, setPhase] = useState<GamePhase>('menu');
   const [runKey, setRunKey] = useState(1);
-  const [activeTab, setActiveTab] = useState<ActiveTab>('race');
+  const [activeTab, setActiveTab] = useState<ActiveTab>(deepLink.roomCode ? 'duel' : 'race');
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [telemetry, setTelemetry] = useState<LiveTelemetry>(() =>
     buildInitialTelemetry(profile.selectedTrack)
@@ -117,11 +128,42 @@ export default function App() {
   const [summary, setSummary] = useState<RunSummary | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
+  // Real-time Online Duel state
+  const [wsStatus, setWsStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected');
+  const [roomState, setRoomState] = useState<RoomStatePayload | null>(null);
+  const [inQueue, setInQueue] = useState(false);
+  const [isOnlineRaceActive, setIsOnlineRaceActive] = useState(false);
+  const [liveRaceSeed, setLiveRaceSeed] = useState<string | null>(null);
+  const [roomResults, setRoomResults] = useState<RoomResultEntry[] | null>(null);
+  const [incomingWaveEvent, setIncomingWaveEvent] = useState<{ seq: number; fromName: string } | null>(null);
+  const [rivalEmote, setRivalEmote] = useState<{ fromName: string; emoji: string } | null>(null);
+
+  const onlineRivalsRef = useRef<LiveRivalTelemetry[]>([]);
   const triggerActionRef = useRef<(() => void) | null>(null);
+  const triggerWaveRef = useRef<(() => void) | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => {
+      setToast((prev) => (prev === msg ? null : prev));
+    }, 2800);
+  }, []);
 
   useEffect(() => {
     initTelegramApp();
     soundEngine.setMuted(profile.muted);
+
+    if (deepLink.challengeShortId) {
+      fetchShortChallenge(deepLink.challengeShortId).then((ghost) => {
+        if (ghost) {
+          setChallengedGhost(ghost);
+          if (ghost.trackId) {
+            setProfile((prev) => ({ ...prev, selectedTrack: ghost.trackId! }));
+          }
+          showToast(`Вызов загружен: ${ghost.racerName}`);
+        }
+      });
+    }
   }, []);
 
   useEffect(() => {
@@ -132,28 +174,122 @@ export default function App() {
     }
   }, [profile]);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    setTimeout(() => {
-      setToast((prev) => (prev === msg ? null : prev));
-    }, 2600);
-  }, []);
+  // Connect & subscribe to WebSocket server when on Duel tab, deep-linked room, or racing online
+  useEffect(() => {
+    const unsubStatus = multiplayerClient.subscribeStatus(setWsStatus);
+    const unsubMsg = multiplayerClient.subscribe((msg) => {
+      if (msg.type === 'room:state') {
+        setInQueue(false);
+        setRoomState(msg.room);
+        setProfile((prev) =>
+          prev.selectedTrack === msg.room.trackId ? prev : { ...prev, selectedTrack: msg.room.trackId }
+        );
+        return;
+      }
+
+      if (msg.type === 'queue:waiting') {
+        setInQueue(true);
+        return;
+      }
+
+      if (msg.type === 'race:start') {
+        soundEngine.unlock();
+        hapticImpact('heavy');
+        setInQueue(false);
+        setSummary(null);
+        setRoomResults(null);
+        onlineRivalsRef.current = [];
+        setLiveRaceSeed(msg.raceSeed);
+        setIsOnlineRaceActive(true);
+        setProfile((prev) => ({ ...prev, selectedTrack: msg.trackId }));
+        setTelemetry(buildInitialTelemetry(msg.trackId, true));
+        setRunKey((k) => k + 1);
+        setPhase('racing');
+        return;
+      }
+
+      if (msg.type === 'race:rivals') {
+        onlineRivalsRef.current = msg.rivals;
+        return;
+      }
+
+      if (msg.type === 'race:incoming_wave') {
+        setIncomingWaveEvent((prev) => ({
+          seq: (prev?.seq || 0) + 1,
+          fromName: msg.fromName,
+        }));
+        return;
+      }
+
+      if (msg.type === 'race:emote') {
+        setRivalEmote({ fromName: msg.fromName, emoji: msg.emoji });
+        setTimeout(() => {
+          setRivalEmote((prev) => (prev?.fromName === msg.fromName ? null : prev));
+        }, 2200);
+        return;
+      }
+
+      if (msg.type === 'room:results') {
+        setRoomResults(msg.results);
+        return;
+      }
+
+      if (msg.type === 'error') {
+        setInQueue(false);
+        showToast(msg.message);
+      }
+    });
+
+    if (activeTab === 'duel' || deepLink.roomCode || roomState || isOnlineRaceActive) {
+      multiplayerClient.connect();
+    }
+
+    return () => {
+      unsubStatus();
+      unsubMsg();
+    };
+  }, [activeTab, deepLink.roomCode, roomState, isOnlineRaceActive, showToast]);
+
+  // Auto-join room from Telegram startapp=room_CODE or ?room=CODE
+  const autoJoinedRef = useRef(false);
+  useEffect(() => {
+    if (deepLink.roomCode && !autoJoinedRef.current) {
+      autoJoinedRef.current = true;
+      multiplayerClient.connect();
+      multiplayerClient.joinRoom(deepLink.roomCode, {
+        id: profile.id,
+        name: profile.name,
+        handle: profile.handle,
+        skinId: profile.selectedSkin,
+      });
+    }
+  }, [deepLink.roomCode, profile.id, profile.name, profile.handle, profile.selectedSkin]);
+
+  const activeTrackSeed = isOnlineRaceActive && liveRaceSeed ? liveRaceSeed : dailySeed;
 
   const activeGhosts = useMemo(() => {
-    const club = buildClubGhosts(trackSeed, profile.selectedTrack);
+    if (isOnlineRaceActive) return [];
+    const club = buildClubGhosts(dailySeed, profile.selectedTrack);
     const list: GhostRun[] = [];
     if (challengedGhost && (!challengedGhost.trackId || challengedGhost.trackId === profile.selectedTrack)) {
       list.push(challengedGhost);
     } else if (
       profile.bestGhost &&
-      profile.bestGhost.seed === trackSeed &&
+      profile.bestGhost.seed === dailySeed &&
       (profile.bestGhost.trackId || 'glacier') === profile.selectedTrack
     ) {
       list.push({ ...profile.bestGhost, racerName: 'Твой рекорд' });
     }
     list.push(...club);
     return list.slice(0, 4);
-  }, [trackSeed, profile.selectedTrack, challengedGhost, profile.bestGhost]);
+  }, [isOnlineRaceActive, dailySeed, profile.selectedTrack, challengedGhost, profile.bestGhost]);
+
+  const onlineRoster = useMemo(() => {
+    if (!isOnlineRaceActive || !roomState) return [];
+    return roomState.players
+      .filter((p) => p.id !== profile.id)
+      .map((p) => ({ id: p.id, name: p.name, skinId: p.skinId }));
+  }, [isOnlineRaceActive, roomState, profile.id]);
 
   const handleSelectTrack = useCallback((trackId: TrackModeId) => {
     soundEngine.unlock();
@@ -166,16 +302,23 @@ export default function App() {
     soundEngine.unlock();
     soundEngine.playClick();
     hapticImpact('medium');
+    setIsOnlineRaceActive(false);
+    setLiveRaceSeed(null);
+    setRoomResults(null);
     setSummary(null);
-    setTelemetry(buildInitialTelemetry(profile.selectedTrack));
+    setTelemetry(buildInitialTelemetry(profile.selectedTrack, false));
     setRunKey((k) => k + 1);
     setPhase('racing');
   }, [profile.selectedTrack]);
 
   const handleAbortRace = useCallback(() => {
     soundEngine.playClick();
+    if (isOnlineRaceActive) {
+      setIsOnlineRaceActive(false);
+      setActiveTab('duel');
+    }
     setPhase('menu');
-  }, []);
+  }, [isOnlineRaceActive]);
 
   const handleToggleMute = useCallback(() => {
     soundEngine.unlock();
@@ -186,50 +329,61 @@ export default function App() {
     });
   }, []);
 
-  const handleFinishRace = useCallback((runSummary: RunSummary) => {
-    setSummary(runSummary);
-    setPhase('finished');
+  const handleFinishRace = useCallback(
+    (runSummary: RunSummary) => {
+      setSummary(runSummary);
+      setPhase('finished');
 
-    setProfile((prev) => {
-      const updatedQuests = prev.quests.map((q) => {
-        if (q.type === 'ice_meters') {
-          return { ...q, progress: q.progress + runSummary.iceRutMeters };
-        }
-        if (q.type === 'tricks') {
-          return { ...q, progress: q.progress + runSummary.tricksDone };
-        }
-        if (q.type === 'overtakes') {
-          return { ...q, progress: q.progress + runSummary.overtakes };
-        }
-        return q;
+      if (runSummary.isOnlineDuel) {
+        multiplayerClient.sendFinish(
+          runSummary.finishTime,
+          runSummary.maxSpeedKmh,
+          runSummary.tricksDone
+        );
+      }
+
+      setProfile((prev) => {
+        const updatedQuests = prev.quests.map((q) => {
+          if (q.type === 'ice_meters') {
+            return { ...q, progress: q.progress + runSummary.iceRutMeters };
+          }
+          if (q.type === 'tricks') {
+            return { ...q, progress: q.progress + runSummary.tricksDone };
+          }
+          if (q.type === 'overtakes') {
+            return { ...q, progress: q.progress + runSummary.overtakes };
+          }
+          return q;
+        });
+
+        const prevTrackBest = prev.bestTimes?.[runSummary.trackId] ?? null;
+        const nextTrackBest =
+          prevTrackBest === null || runSummary.finishTime < prevTrackBest
+            ? runSummary.finishTime
+            : prevTrackBest;
+
+        const isGlobalOrGlacierBest =
+          runSummary.trackId === 'glacier' &&
+          (prev.bestTime === null || runSummary.finishTime < prev.bestTime);
+
+        return {
+          ...prev,
+          frostBalance: prev.frostBalance + runSummary.frostTotal,
+          crystalsBalance: prev.crystalsBalance + runSummary.crystalsEarned,
+          bestTime: isGlobalOrGlacierBest ? runSummary.finishTime : prev.bestTime,
+          bestTimes: {
+            ...prev.bestTimes,
+            [runSummary.trackId]: nextTrackBest,
+          },
+          bestGhost: runSummary.isNewBest ? runSummary.recordedGhost : prev.bestGhost,
+          totalRuns: prev.totalRuns + 1,
+          ticketsLeft: Math.max(0, prev.ticketsLeft - 1),
+          quests: updatedQuests,
+        };
       });
-
-      const prevTrackBest = prev.bestTimes?.[runSummary.trackId] ?? null;
-      const nextTrackBest =
-        prevTrackBest === null || runSummary.finishTime < prevTrackBest
-          ? runSummary.finishTime
-          : prevTrackBest;
-
-      const isGlobalOrGlacierBest =
-        runSummary.trackId === 'glacier' &&
-        (prev.bestTime === null || runSummary.finishTime < prev.bestTime);
-
-      return {
-        ...prev,
-        frostBalance: prev.frostBalance + runSummary.frostTotal,
-        crystalsBalance: prev.crystalsBalance + runSummary.crystalsEarned,
-        bestTime: isGlobalOrGlacierBest ? runSummary.finishTime : prev.bestTime,
-        bestTimes: {
-          ...prev.bestTimes,
-          [runSummary.trackId]: nextTrackBest,
-        },
-        bestGhost: runSummary.isNewBest ? runSummary.recordedGhost : prev.bestGhost,
-        totalRuns: prev.totalRuns + 1,
-        ticketsLeft: Math.max(0, prev.ticketsLeft - 1),
-        quests: updatedQuests,
-      };
-    });
-  }, []);
+    },
+    []
+  );
 
   const handleSelectSkin = useCallback((skinId: SledSkinId) => {
     soundEngine.unlock();
@@ -370,11 +524,85 @@ export default function App() {
     setChallengedGhost(null);
     const url = new URL(window.location.href);
     url.searchParams.delete('challenge');
+    url.searchParams.delete('cid');
     window.history.replaceState({}, '', url.toString());
   }, []);
 
+  const handleCreateRoom = useCallback(() => {
+    soundEngine.unlock();
+    soundEngine.playClick();
+    multiplayerClient.connect();
+    multiplayerClient.createRoom(
+      {
+        id: profile.id,
+        name: profile.name,
+        handle: profile.handle,
+        skinId: profile.selectedSkin,
+      },
+      profile.selectedTrack
+    );
+  }, [profile.id, profile.name, profile.handle, profile.selectedSkin, profile.selectedTrack]);
+
+  const handleJoinRoom = useCallback(
+    (code: string) => {
+      soundEngine.unlock();
+      soundEngine.playClick();
+      multiplayerClient.connect();
+      multiplayerClient.joinRoom(code, {
+        id: profile.id,
+        name: profile.name,
+        handle: profile.handle,
+        skinId: profile.selectedSkin,
+      });
+    },
+    [profile.id, profile.name, profile.handle, profile.selectedSkin]
+  );
+
+  const handleLeaveRoom = useCallback(() => {
+    soundEngine.playClick();
+    multiplayerClient.leaveRoom();
+    setRoomState(null);
+    setIsOnlineRaceActive(false);
+    setLiveRaceSeed(null);
+  }, []);
+
+  const handleJoinQueue = useCallback(() => {
+    soundEngine.unlock();
+    soundEngine.playClick();
+    multiplayerClient.connect();
+    multiplayerClient.joinQueue(
+      {
+        id: profile.id,
+        name: profile.name,
+        handle: profile.handle,
+        skinId: profile.selectedSkin,
+      },
+      profile.selectedTrack
+    );
+  }, [profile.id, profile.name, profile.handle, profile.selectedSkin, profile.selectedTrack]);
+
+  const handleLeaveQueue = useCallback(() => {
+    soundEngine.playClick();
+    multiplayerClient.leaveQueue();
+    setInQueue(false);
+  }, []);
+
+  const handleSetRoomTrack = useCallback((trackId: TrackModeId) => {
+    soundEngine.playClick();
+    multiplayerClient.setTrack(trackId);
+  }, []);
+
+  const handleToggleRoomReady = useCallback(() => {
+    soundEngine.unlock();
+    soundEngine.playClick();
+    hapticSelection();
+    const me = roomState?.players.find((p) => p.id === profile.id);
+    multiplayerClient.setReady(!me?.ready, profile.selectedSkin);
+  }, [roomState, profile.id, profile.selectedSkin]);
+
   const navTabs: Array<{ id: ActiveTab; label: string; icon: typeof Flag }> = [
     { id: 'race', label: 'Спуск', icon: Flag },
+    { id: 'duel', label: 'Дуэль', icon: Swords },
     { id: 'garage', label: 'Гараж', icon: Wrench },
     { id: 'league', label: 'Лига', icon: Trophy },
     { id: 'squad', label: 'Упряжка', icon: Users },
@@ -387,11 +615,15 @@ export default function App() {
       <SledViewport
         phase={phase}
         runKey={runKey}
-        trackSeed={trackSeed}
+        trackSeed={activeTrackSeed}
         trackId={profile.selectedTrack}
         skinId={profile.selectedSkin}
         upgrades={profile.upgrades}
         ghosts={activeGhosts}
+        isOnlineDuel={isOnlineRaceActive}
+        onlineRoster={onlineRoster}
+        onlineRivalsRef={onlineRivalsRef}
+        incomingWaveEvent={incomingWaveEvent}
         playerName={profile.name}
         playerHandle={profile.handle}
         playerId={profile.id}
@@ -399,6 +631,9 @@ export default function App() {
         squadCount={profile.squad.length}
         starsPassActive={profile.starsPassActive}
         triggerActionRef={triggerActionRef}
+        triggerWaveRef={triggerWaveRef}
+        onSendTelemetry={(data) => multiplayerClient.sendTelemetry(data)}
+        onTriggerFrostWave={() => multiplayerClient.sendEvent('frost_wave')}
         onTelemetry={setTelemetry}
         onFinish={handleFinishRace}
       />
@@ -411,7 +646,7 @@ export default function App() {
 
       {phase === 'menu' && (
         <>
-          <header className="absolute top-0 left-0 right-0 z-20 flex items-center justify-between gap-4 px-4 sm:px-6 py-3 bg-slate-950/85 border-b border-white/10">
+          <header className="absolute top-0 left-0 right-0 z-20 flex items-center justify-between gap-4 px-4 sm:px-6 py-3 tg-safe-top bg-slate-950/85 border-b border-white/10">
             <div className="flex items-center gap-3 min-w-0">
               <span className="font-display text-base sm:text-lg font-extrabold text-white tracking-tight whitespace-nowrap shrink-0">
                 Ледяной Желоб
@@ -455,7 +690,7 @@ export default function App() {
             </div>
           </header>
 
-          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 w-[calc(100%-24px)] max-w-[920px] flex flex-col items-center">
+          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 w-[calc(100%-24px)] max-w-[920px] flex flex-col items-center tg-safe-bottom">
             <button
               type="button"
               onClick={() => setDockCollapsed((c) => !c)}
@@ -480,7 +715,16 @@ export default function App() {
                   activeTab={activeTab}
                   profile={profile}
                   challengedGhost={challengedGhost}
+                  wsStatus={wsStatus}
+                  roomState={roomState}
+                  inQueue={inQueue}
                   onStartRace={handleStartRace}
+                  onOpenDuelTab={() => {
+                    soundEngine.unlock();
+                    soundEngine.playClick();
+                    hapticSelection();
+                    setActiveTab('duel');
+                  }}
                   onSelectTrack={handleSelectTrack}
                   onClearChallenge={handleClearChallenge}
                   onSelectSkin={handleSelectSkin}
@@ -490,11 +734,18 @@ export default function App() {
                   onBuyStarsPack={handleBuyStarsPack}
                   onSimulateInviteFriend={handleSimulateInviteFriend}
                   onShareAction={handleShareAction}
+                  onCreateRoom={handleCreateRoom}
+                  onJoinRoom={handleJoinRoom}
+                  onLeaveRoom={handleLeaveRoom}
+                  onJoinQueue={handleJoinQueue}
+                  onLeaveQueue={handleLeaveQueue}
+                  onSetRoomTrack={handleSetRoomTrack}
+                  onToggleRoomReady={handleToggleRoomReady}
                 />
 
                 <nav
                   aria-label="Основные разделы"
-                  className="mt-4 pt-3 border-t border-white/10 grid grid-cols-4 gap-1.5"
+                  className="mt-4 pt-3 border-t border-white/10 grid grid-cols-5 gap-1.5"
                 >
                   {navTabs.map((t) => {
                     const Icon = t.icon;
@@ -503,6 +754,7 @@ export default function App() {
                       t.id === 'league'
                         ? profile.quests.filter((q) => !q.claimed && q.progress >= q.target).length
                         : 0;
+                    const roomPlayersCount = t.id === 'duel' && roomState ? roomState.players.length : 0;
 
                     return (
                       <button
@@ -514,7 +766,7 @@ export default function App() {
                           hapticSelection();
                           setActiveTab(t.id);
                         }}
-                        className={`min-h-[44px] px-2 py-2 rounded-xl flex items-center justify-center gap-2 text-xs sm:text-sm font-semibold whitespace-nowrap transition-colors ${
+                        className={`min-h-[44px] px-1.5 sm:px-2 py-2 rounded-xl flex items-center justify-center gap-1.5 text-[11px] sm:text-sm font-semibold whitespace-nowrap transition-colors ${
                           active
                             ? 'bg-sky-400 text-slate-950'
                             : 'bg-slate-900/70 text-slate-300 hover:text-white hover:bg-slate-800'
@@ -531,6 +783,15 @@ export default function App() {
                             +{unclaimedQuests}
                           </span>
                         )}
+                        {roomPlayersCount > 0 && (
+                          <span
+                            className={`font-mono-num text-[11px] font-bold ${
+                              active ? 'text-slate-900' : 'text-emerald-400'
+                            }`}
+                          >
+                            {roomPlayersCount}
+                          </span>
+                        )}
                       </button>
                     );
                   })}
@@ -545,8 +806,11 @@ export default function App() {
         <RaceHud
           telemetry={telemetry}
           muted={profile.muted}
+          rivalEmote={rivalEmote}
           onToggleMute={handleToggleMute}
           onTriggerAction={() => triggerActionRef.current?.()}
+          onTriggerWave={() => triggerWaveRef.current?.()}
+          onSendEmote={(emoji) => multiplayerClient.sendEvent('emote', emoji)}
           onAbortRace={handleAbortRace}
         />
       )}
@@ -554,8 +818,21 @@ export default function App() {
       {phase === 'finished' && summary && (
         <PostRunModal
           summary={summary}
-          onRaceAgain={handleStartRace}
-          onCloseToMenu={() => setPhase('menu')}
+          roomResults={roomResults}
+          playerId={profile.id}
+          onRaceAgain={() => {
+            if (summary.isOnlineDuel) {
+              setIsOnlineRaceActive(false);
+              setPhase('menu');
+              setActiveTab('duel');
+            } else {
+              handleStartRace();
+            }
+          }}
+          onCloseToMenu={() => {
+            setIsOnlineRaceActive(false);
+            setPhase('menu');
+          }}
           onShareSuccess={handleShareAction}
         />
       )}

@@ -190,6 +190,37 @@ class SoundEngine {
     this.playTone(150, 45, 0.26, 'sawtooth', 0.2);
   }
 
+  public playBoostPad() {
+    this.playTone(440, 1120, 0.2, 'triangle', 0.16);
+    setTimeout(() => this.playTone(660, 1480, 0.18, 'sine', 0.11), 45);
+  }
+
+  public playFrostWave() {
+    this.playTone(980, 260, 0.32, 'sawtooth', 0.11);
+    this.playTone(1480, 740, 0.28, 'triangle', 0.12);
+  }
+
+  public playFever() {
+    this.playTone(587.33, 880, 0.16, 'triangle', 0.14);
+    setTimeout(() => this.playTone(880, 1174.66, 0.22, 'sine', 0.13), 80);
+  }
+
+  public playLandingSnow() {
+    this.playTone(135, 52, 0.16, 'sine', 0.16);
+    this.playTone(260, 95, 0.11, 'triangle', 0.08);
+  }
+
+  public playZoneTransition(phase: 'plateau' | 'canyon' | 'village') {
+    if (phase === 'canyon') {
+      this.playTone(987.77, 1479.98, 0.34, 'sine', 0.09);
+      setTimeout(() => this.playTone(1318.51, 1975.53, 0.38, 'triangle', 0.07), 85);
+    } else if (phase === 'village') {
+      this.playTone(523.25, 523.25, 0.28, 'triangle', 0.09);
+      setTimeout(() => this.playTone(659.25, 659.25, 0.28, 'triangle', 0.08), 80);
+      setTimeout(() => this.playTone(783.99, 783.99, 0.34, 'sine', 0.08), 160);
+    }
+  }
+
   public playFinish() {
     const notes = [523.25, 659.25, 783.99, 1046.5];
     notes.forEach((n, idx) => {

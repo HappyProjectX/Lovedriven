@@ -1,0 +1,76 @@
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+export const GLB_ASSET_PATHS = {
+  sledHero: '/models/sled_hero.glb',
+  alpineChalet: '/models/alpine_chalet.glb',
+  canyonGate: '/models/canyon_gate.glb',
+  finishArch: '/models/finish_arch.glb',
+} as const;
+
+const sharedLoader = new GLTFLoader();
+
+/**
+ * Loads an optional .glb model (e.g. generated in Mesh AI / Meshy),
+ * normalizes its pivot so bottom-center sits at (0, 0, 0),
+ * scales uniformly to `targetHeight`, and enables shadows.
+ * Returns null gracefully if the file is not present.
+ */
+export async function loadNormalizedGlbModel(
+  url: string,
+  targetHeight: number
+): Promise<THREE.Group | null> {
+  try {
+    const probe = await fetch(url, { method: 'HEAD' });
+    if (!probe.ok) return null;
+
+    const gltf = await sharedLoader.loadAsync(url);
+    const root = gltf.scene;
+    if (!root) return null;
+
+    root.traverse((child) => {
+      if ((child as THREE.Mesh).isMesh) {
+        const mesh = child as THREE.Mesh;
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+      }
+    });
+
+    const box = new THREE.Box3().setFromObject(root);
+    const size = new THREE.Vector3();
+    const center = new THREE.Vector3();
+    box.getSize(size);
+    box.getCenter(center);
+
+    const safeHeight = Math.max(0.001, size.y);
+    const scale = targetHeight / safeHeight;
+
+    const container = new THREE.Group();
+    root.scale.setScalar(scale);
+    root.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
+    container.add(root);
+    return container;
+  } catch {
+    return null;
+  }
+}
+
+export function disposeGlbObject(root: THREE.Object3D): void {
+  root.traverse((child) => {
+    if ((child as THREE.Mesh).isMesh) {
+      const mesh = child as THREE.Mesh;
+      mesh.geometry?.dispose();
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      mats.forEach((mat) => {
+        if (!mat) return;
+        const std = mat as THREE.MeshStandardMaterial;
+        std.map?.dispose();
+        std.normalMap?.dispose();
+        std.roughnessMap?.dispose();
+        std.metalnessMap?.dispose();
+        std.emissiveMap?.dispose();
+        mat.dispose();
+      });
+    }
+  });
+}

@@ -1,11 +1,14 @@
 import React, { useState } from 'react';
-import { Check, Copy, RotateCcw, Share2, Trophy } from 'lucide-react';
+import { Check, Copy, RotateCcw, Share2, Swords, Trophy } from 'lucide-react';
 import { TRACK_CONFIGS } from '../data/gameData';
 import { RunSummary } from '../types/game';
-import { buildChallengeShareUrl, shareViaTelegram } from '../utils/telegram';
+import { RoomResultEntry } from '../types/multiplayer';
+import { buildChallengeShareUrl, saveShortChallenge, shareViaTelegram } from '../utils/telegram';
 
 interface PostRunModalProps {
   summary: RunSummary;
+  roomResults: RoomResultEntry[] | null;
+  playerId: string;
   onRaceAgain: () => void;
   onCloseToMenu: () => void;
   onShareSuccess: () => void;
@@ -13,6 +16,8 @@ interface PostRunModalProps {
 
 export const PostRunModal: React.FC<PostRunModalProps> = ({
   summary,
+  roomResults,
+  playerId,
   onRaceAgain,
   onCloseToMenu,
   onShareSuccess,
@@ -20,27 +25,47 @@ export const PostRunModal: React.FC<PostRunModalProps> = ({
   const [copied, setCopied] = useState(false);
   const trackName = TRACK_CONFIGS[summary.trackId].name;
 
-  const challengeUrl = buildChallengeShareUrl(summary.recordedGhost);
+  const fallbackChallengeUrl = buildChallengeShareUrl(summary.recordedGhost);
   const shareText = `Я пролетел «${trackName}» за ${summary.finishTime.toFixed(2)}с (${summary.maxSpeedKmh} км/ч)! Жми на ссылку и попробуй обогнать моего призрака в Telegram.`;
 
-  const handleShareTelegram = () => {
-    onShareSuccess();
-    shareViaTelegram(challengeUrl, shareText);
+  const resolveBestChallengeUrl = async () => {
+    const shortId = await saveShortChallenge(summary.recordedGhost);
+    if (shortId) {
+      const tgAppUrl = (import.meta.env.VITE_TG_APP_URL as string | undefined)?.trim();
+      if (tgAppUrl) {
+        const sep = tgAppUrl.includes('?') ? '&' : '?';
+        return `${tgAppUrl}${sep}startapp=${shortId}`;
+      }
+      const url = new URL(window.location.href);
+      url.searchParams.delete('room');
+      url.searchParams.delete('challenge');
+      url.searchParams.set('cid', shortId);
+      return url.toString();
+    }
+    return fallbackChallengeUrl;
   };
 
-  const handleCopyLink = () => {
+  const handleShareTelegram = async () => {
     onShareSuccess();
-    navigator.clipboard?.writeText(`${shareText}\n${challengeUrl}`);
+    const url = await resolveBestChallengeUrl();
+    shareViaTelegram(url, shareText);
+  };
+
+  const handleCopyLink = async () => {
+    onShareSuccess();
+    const url = await resolveBestChallengeUrl();
+    navigator.clipboard?.writeText(`${shareText}\n${url}`);
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
   };
 
   return (
     <div className="absolute inset-0 z-30 flex items-end sm:items-center justify-center bg-slate-950/75 p-4">
-      <div className="w-full max-w-md rounded-2xl bg-[#0b1528] border border-white/15 p-5 sm:p-6 shadow-2xl">
+      <div className="w-full max-w-md rounded-2xl bg-[#0b1528] border border-white/15 p-5 sm:p-6 shadow-2xl max-h-[90vh] overflow-y-auto sheet-scroll">
         <div className="flex items-start justify-between gap-3">
           <div>
-            <div className="text-xs font-semibold text-sky-400">
+            <div className="text-xs font-semibold text-sky-400 flex items-center gap-1.5">
+              {summary.isOnlineDuel && <Swords className="w-3.5 h-3.5" />}
               {trackName} · {summary.isNewBest ? 'Новый рекорд' : 'Финиш'}
             </div>
             <div className="font-mono-num text-4xl font-extrabold text-white mt-1">
@@ -60,6 +85,30 @@ export const PostRunModal: React.FC<PostRunModalProps> = ({
             )}
           </div>
         </div>
+
+        {/* Live Online Room Standings */}
+        {summary.isOnlineDuel && roomResults && roomResults.length > 0 && (
+          <div className="mt-4 rounded-xl bg-slate-900/95 border border-sky-400/25 overflow-hidden divide-y divide-white/10">
+            <div className="px-3.5 py-2 text-[11px] font-semibold text-sky-300 bg-sky-500/10">
+              Зачёт онлайн-дуэли
+            </div>
+            {roomResults.map((r) => (
+              <div
+                key={r.id}
+                className={`flex items-center justify-between px-3.5 py-2 text-xs ${
+                  r.id === playerId ? 'bg-sky-500/15 font-bold text-white' : 'text-slate-200'
+                }`}
+              >
+                <span className="truncate">
+                  #{r.rank} · {r.name}
+                </span>
+                <span className="font-mono-num text-amber-400 shrink-0">
+                  {r.finishTime !== null ? `${r.finishTime.toFixed(2)}с` : 'Едет...'}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
 
         <div className="mt-4 grid grid-cols-2 gap-2.5 text-xs">
           <div className="rounded-xl bg-slate-900/90 border border-white/10 p-3">
@@ -119,7 +168,7 @@ export const PostRunModal: React.FC<PostRunModalProps> = ({
               className="min-h-[44px] rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              Реванш
+              {summary.isOnlineDuel ? 'В лобби' : 'Реванш'}
             </button>
 
             <button
@@ -127,7 +176,7 @@ export const PostRunModal: React.FC<PostRunModalProps> = ({
               onClick={onCloseToMenu}
               className="min-h-[44px] rounded-xl bg-slate-900 border border-white/10 hover:bg-slate-800 text-xs font-semibold text-slate-300 hover:text-white whitespace-nowrap"
             >
-              В гараж
+              В меню
             </button>
           </div>
         </div>

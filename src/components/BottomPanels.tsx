@@ -4,9 +4,11 @@ import {
   Copy,
   Gift,
   Lock,
+  Radio,
   Share2,
   ShieldCheck,
   Star,
+  Swords,
   Trophy,
   UserPlus,
   Wrench,
@@ -21,13 +23,23 @@ import {
   TrackModeId,
   UpgradeLevels,
 } from '../types/game';
-import { buildChallengeShareUrl, buildInviteUrl, shareViaTelegram } from '../utils/telegram';
+import { RoomStatePayload } from '../types/multiplayer';
+import {
+  buildChallengeShareUrl,
+  buildInviteUrl,
+  buildRoomShareUrl,
+  shareViaTelegram,
+} from '../utils/telegram';
 
 interface BottomPanelsProps {
   activeTab: ActiveTab;
   profile: PlayerProfile;
   challengedGhost: GhostRun | null;
+  wsStatus: 'disconnected' | 'connecting' | 'connected';
+  roomState: RoomStatePayload | null;
+  inQueue: boolean;
   onStartRace: () => void;
+  onOpenDuelTab: () => void;
   onSelectTrack: (trackId: TrackModeId) => void;
   onClearChallenge: () => void;
   onSelectSkin: (skinId: SledSkinId) => void;
@@ -37,13 +49,24 @@ interface BottomPanelsProps {
   onBuyStarsPack: (packId: 'pass' | 'frost_box' | 'tickets') => void;
   onSimulateInviteFriend: () => void;
   onShareAction: () => void;
+  onCreateRoom: () => void;
+  onJoinRoom: (code: string) => void;
+  onLeaveRoom: () => void;
+  onJoinQueue: () => void;
+  onLeaveQueue: () => void;
+  onSetRoomTrack: (trackId: TrackModeId) => void;
+  onToggleRoomReady: () => void;
 }
 
 export const BottomPanels: React.FC<BottomPanelsProps> = ({
   activeTab,
   profile,
   challengedGhost,
+  wsStatus,
+  roomState,
+  inQueue,
   onStartRace,
+  onOpenDuelTab,
   onSelectTrack,
   onClearChallenge,
   onSelectSkin,
@@ -53,8 +76,17 @@ export const BottomPanels: React.FC<BottomPanelsProps> = ({
   onBuyStarsPack,
   onSimulateInviteFriend,
   onShareAction,
+  onCreateRoom,
+  onJoinRoom,
+  onLeaveRoom,
+  onJoinQueue,
+  onLeaveQueue,
+  onSetRoomTrack,
+  onToggleRoomReady,
 }) => {
   const [copiedInvite, setCopiedInvite] = useState(false);
+  const [copiedRoom, setCopiedRoom] = useState(false);
+  const [joinCodeInput, setJoinCodeInput] = useState('');
   const [leagueSubTab, setLeagueSubTab] = useState<'leaders' | 'quests' | 'shop'>('leaders');
 
   if (activeTab === 'race') {
@@ -83,9 +115,9 @@ export const BottomPanels: React.FC<BottomPanelsProps> = ({
           </div>
         )}
 
-        {/* 3 Alpine Slopes Selector */}
-        <div className="grid grid-cols-3 gap-2">
-          {(Object.values(TRACK_CONFIGS)).map((t) => {
+        {/* 5 Alpine Slopes Selector */}
+        <div className="flex gap-2 overflow-x-auto pb-1 snap-x sm:grid sm:grid-cols-5 sm:overflow-visible sm:pb-0 sheet-scroll">
+          {Object.values(TRACK_CONFIGS).map((t) => {
             const selected = profile.selectedTrack === t.id;
             const rec = profile.bestTimes?.[t.id];
             return (
@@ -93,13 +125,13 @@ export const BottomPanels: React.FC<BottomPanelsProps> = ({
                 key={t.id}
                 type="button"
                 onClick={() => onSelectTrack(t.id)}
-                className={`text-left rounded-xl p-2.5 sm:p-3 border transition-colors ${
+                className={`min-w-[132px] sm:min-w-0 snap-start shrink-0 text-left rounded-xl p-2.5 border transition-colors ${
                   selected
                     ? 'bg-sky-400/15 border-sky-400 text-white'
                     : 'bg-slate-900/80 border-white/10 text-slate-300 hover:border-white/25'
                 }`}
               >
-                <div className="text-xs sm:text-sm font-bold truncate">{t.name}</div>
+                <div className="text-xs font-bold truncate">{t.name}</div>
                 <div className="text-[11px] text-amber-400 font-mono-num mt-0.5 truncate">
                   ×{t.frostMultiplier.toFixed(2)} FROST
                 </div>
@@ -134,13 +166,252 @@ export const BottomPanels: React.FC<BottomPanelsProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onStartRace}
-            className="min-h-[52px] px-8 py-3 rounded-xl bg-sky-400 hover:bg-sky-300 active:scale-[0.98] text-slate-950 font-display font-extrabold text-base transition-transform whitespace-nowrap shrink-0 shadow-lg"
-          >
-            {challengedGhost ? 'Принять вызов' : 'Начать спуск'}
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onOpenDuelTab}
+              className="min-h-[52px] px-4 py-3 rounded-xl bg-slate-900 border border-sky-400/35 hover:bg-slate-800 text-sky-300 font-display font-bold text-sm flex items-center gap-2 whitespace-nowrap"
+            >
+              <Swords className="w-4 h-4" />
+              С другом
+            </button>
+
+            <button
+              type="button"
+              onClick={onStartRace}
+              className="min-h-[52px] flex-1 sm:flex-none px-7 py-3 rounded-xl bg-sky-400 hover:bg-sky-300 active:scale-[0.98] text-slate-950 font-display font-extrabold text-base transition-transform whitespace-nowrap shadow-lg"
+            >
+              {challengedGhost ? 'Принять вызов' : 'Начать спуск'}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (activeTab === 'duel') {
+    if (roomState) {
+      const me = roomState.players.find((p) => p.id === profile.id);
+      const isHost = roomState.hostId === profile.id;
+      const roomShareUrl = buildRoomShareUrl(roomState.code);
+      const allReady = roomState.players.length >= 2 && roomState.players.every((p) => p.ready);
+
+      const handleCopyRoomLink = () => {
+        navigator.clipboard?.writeText(roomShareUrl);
+        setCopiedRoom(true);
+        setTimeout(() => setCopiedRoom(false), 1800);
+      };
+
+      const handleInviteToRoom = () => {
+        onShareAction();
+        shareViaTelegram(
+          roomShareUrl,
+          `Залетай ко мне в живую 3D-дуэль в «Ледяной Желоб»! Код комнаты: ${roomState.code}. Погонимся в реальном времени!`
+        );
+      };
+
+      return (
+        <div className="space-y-4 max-h-[54vh] overflow-y-auto sheet-scroll pr-1">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-xs font-semibold text-sky-400 flex items-center gap-1.5">
+                <Swords className="w-3.5 h-3.5" />
+                Онлайн-комната · до 4 игроков
+              </div>
+              <div className="font-mono-num text-2xl font-extrabold text-white tracking-wider mt-0.5">
+                {roomState.code}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleCopyRoomLink}
+                className="min-h-[40px] px-3.5 rounded-xl bg-slate-900 border border-white/10 hover:bg-slate-800 text-xs font-semibold text-white flex items-center gap-1.5 whitespace-nowrap"
+              >
+                {copiedRoom ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                {copiedRoom ? 'Скопировано' : 'Ссылка'}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleInviteToRoom}
+                className="min-h-[40px] px-3.5 rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                Позвать в TG
+              </button>
+
+              <button
+                type="button"
+                onClick={onLeaveRoom}
+                className="min-h-[40px] px-3 rounded-xl bg-slate-900 border border-white/10 hover:bg-slate-800 text-xs font-semibold text-slate-300 hover:text-white whitespace-nowrap"
+              >
+                Выйти
+              </button>
+            </div>
+          </div>
+
+          {/* Track picker (host controls, guest sees current track) */}
+          <div className="flex gap-2 overflow-x-auto pb-1 snap-x sm:grid sm:grid-cols-5 sm:overflow-visible sm:pb-0 sheet-scroll">
+            {Object.values(TRACK_CONFIGS).map((t) => {
+              const selected = roomState.trackId === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  disabled={!isHost}
+                  onClick={() => onSetRoomTrack(t.id)}
+                  className={`min-w-[128px] sm:min-w-0 snap-start shrink-0 text-left rounded-xl p-2.5 border transition-colors ${
+                    selected
+                      ? 'bg-sky-400/15 border-sky-400 text-white'
+                      : 'bg-slate-900/75 border-white/10 text-slate-400'
+                  } ${isHost ? 'hover:border-white/25' : 'cursor-default'}`}
+                >
+                  <div className="text-xs font-bold truncate">{t.name}</div>
+                  <div className="text-[11px] font-mono-num text-amber-400 mt-0.5">
+                    ×{t.frostMultiplier.toFixed(2)} FROST
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Live Room Players */}
+          <div className="divide-y divide-white/10 rounded-xl bg-slate-900/90 border border-white/10 overflow-hidden">
+            {roomState.players.map((p) => (
+              <div key={p.id} className="flex items-center justify-between gap-3 px-4 py-2.5">
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-white truncate">
+                    {p.name} {p.id === profile.id ? '(Вы)' : ''}
+                    {p.isHost ? ' · Хост' : ''}
+                  </div>
+                  <div className="text-xs text-slate-400 truncate">
+                    {p.handle} · {SLED_SKINS[p.skinId].name}
+                  </div>
+                </div>
+                <span
+                  className={`text-xs font-bold px-2.5 py-1 rounded-lg whitespace-nowrap ${
+                    p.ready
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                      : 'bg-slate-800 text-slate-400'
+                  }`}
+                >
+                  {p.ready ? 'Готов' : 'Ожидает'}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <p className="text-xs text-slate-300">
+              {roomState.players.length < 2
+                ? 'Отправь ссылку другу или дай код комнаты — старт откроется, когда зайдут минимум 2 игрока.'
+                : allReady
+                  ? 'Все готовы — запускаем синхронный старт!'
+                  : 'Нажми «Готов к спуску». Победитель дуэли получает ×1.4 FROST!'}
+            </p>
+
+            <button
+              type="button"
+              onClick={onToggleRoomReady}
+              className={`min-h-[48px] px-7 py-2.5 rounded-xl font-display font-extrabold text-sm whitespace-nowrap shrink-0 transition-colors ${
+                me?.ready
+                  ? 'bg-emerald-400 text-slate-950 hover:bg-emerald-300'
+                  : 'bg-sky-400 text-slate-950 hover:bg-sky-300'
+              }`}
+            >
+              {me?.ready ? 'Готов (отменить)' : 'Готов к спуску'}
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div className="space-y-4 max-h-[54vh] overflow-y-auto sheet-scroll pr-1">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="font-display text-lg font-bold text-white flex items-center gap-2">
+              <Swords className="w-4 h-4 text-sky-400" />
+              Живая онлайн-дуэль с другом
+            </h3>
+            <p className="text-xs text-slate-300 mt-0.5">
+              Реальный совместный заезд по WebSocket: обгоны, ледяные волны и награда ×1.4 победителю.
+            </p>
+          </div>
+
+          <span className="text-[11px] font-mono-num text-slate-400">
+            {wsStatus === 'connected'
+              ? 'Сервер подключён'
+              : wsStatus === 'connecting'
+                ? 'Подключение...'
+                : 'Офлайн'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {/* Create Room or Matchmake */}
+          <div className="rounded-xl bg-slate-900/90 border border-white/10 p-3.5 space-y-2.5">
+            <div className="text-sm font-bold text-white">Создать дуэль или найти соперника</div>
+            <p className="text-xs text-slate-400">
+              Создай приватную комнату для друга из Telegram или встань в общую очередь.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={onCreateRoom}
+                className="min-h-[44px] flex-1 px-4 rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 font-display font-bold text-xs whitespace-nowrap"
+              >
+                Создать комнату
+              </button>
+
+              {inQueue ? (
+                <button
+                  type="button"
+                  onClick={onLeaveQueue}
+                  className="min-h-[44px] px-4 rounded-xl bg-amber-400/20 border border-amber-400/40 text-amber-300 font-semibold text-xs flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <Radio className="w-3.5 h-3.5" />
+                  Поиск... (Отмена)
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onJoinQueue}
+                  className="min-h-[44px] px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-semibold text-xs whitespace-nowrap"
+                >
+                  Быстрый поиск
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Join by Code */}
+          <div className="rounded-xl bg-slate-900/90 border border-white/10 p-3.5 space-y-2.5">
+            <div className="text-sm font-bold text-white">Войти по коду друга</div>
+            <p className="text-xs text-slate-400">
+              Введи 5-значный код комнаты или открой приглашение прямо в Telegram.
+            </p>
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                maxLength={6}
+                value={joinCodeInput}
+                onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
+                placeholder="Код (напр. ICE42)"
+                className="min-h-[44px] flex-1 min-w-0 rounded-xl bg-slate-950 border border-white/15 px-3 text-sm font-mono-num text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+              />
+              <button
+                type="button"
+                disabled={joinCodeInput.trim().length < 4}
+                onClick={() => onJoinRoom(joinCodeInput)}
+                className="min-h-[44px] px-4 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 font-display font-bold text-xs whitespace-nowrap shrink-0"
+              >
+                Войти
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     );
@@ -496,7 +767,7 @@ export const BottomPanels: React.FC<BottomPanelsProps> = ({
     );
   }
 
-  // activeTab === 'squad' (Viral Telegram Invite & Referral Multiplier)
+  // activeTab === 'squad'
   const inviteUrl = buildInviteUrl(profile.id);
   const challengeReadyUrl = profile.bestGhost ? buildChallengeShareUrl(profile.bestGhost) : inviteUrl;
 

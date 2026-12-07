@@ -1,5 +1,19 @@
 export type SledSkinId = 'classic_wood' | 'arctic_carbon' | 'olympic_gold' | 'cyber_skiff';
-export type TrackModeId = 'glacier' | 'aurora' | 'peak';
+export type TrackModeId = 'glacier' | 'aurora' | 'peak' | 'canyon' | 'village';
+export type ZonePhase = 'plateau' | 'canyon' | 'village';
+
+export interface ZoneAtmosphere {
+  fogColor: number;
+  fogDensity: number;
+  sunColor: number;
+  sunIntensity: number;
+  hemiSky: number;
+  hemiGround: number;
+  hemiIntensity: number;
+  rimColor: number;
+  headlightIntensity: number;
+  exposure: number;
+}
 
 export interface TrackConfig {
   id: TrackModeId;
@@ -20,7 +34,9 @@ export interface TrackConfig {
   snowCenterColor: number;
   snowBankColor: number;
   snowRidgeColor: number;
-  skyMode: 0 | 1 | 2;
+  skyMode: 0 | 1 | 2 | 3 | 4;
+  zoneCutoffs: [number, number];
+  zones: Record<ZonePhase, ZoneAtmosphere>;
 }
 
 export interface SledSkin {
@@ -112,11 +128,17 @@ export interface LiveTelemetry {
   frostEarned: number;
   crystalsEarned: number;
   comboCount: number;
+  feverMode: boolean;
+  waveCharge: number;
+  isOnlineDuel: boolean;
+  incomingWaveFlash: number;
   countdown: number;
   bannerEvent: string | null;
   rankPosition: number;
   totalRacers: number;
-  gapMeters: number; // positive = ahead of 1st ghost, negative = behind 1st ghost
+  gapMeters: number; // positive = ahead of 1st rival/ghost, negative = behind
+  zonePhase: ZonePhase;
+  zoneLabel: string;
 }
 
 export interface RunSummary {
@@ -136,6 +158,7 @@ export interface RunSummary {
   maxSpeedKmh: number;
   peakCombo: number;
   beatFriendName: string | null;
+  isOnlineDuel?: boolean;
   recordedGhost: GhostRun;
 }
 
@@ -161,4 +184,5 @@ export interface PlayerProfile {
 }
 
 export type GamePhase = 'menu' | 'racing' | 'finished';
-export type ActiveTab = 'race' | 'garage' | 'league' | 'squad';
+export type ActiveTab = 'race' | 'duel' | 'garage' | 'league' | 'squad';
+

@@ -3,6 +3,7 @@ import {
   TRACK_CONFIGS,
   TRACK_HALF_WIDTH,
   TrackCurveParams,
+  computeZoneProgress,
   createRng,
   getTrackCurveParams,
   hashSeed,
@@ -12,9 +13,18 @@ import {
 } from '../data/gameData';
 import { TrackModeId } from '../types/game';
 import {
+  createFinishBannerTexture,
+  createGlacialIceAlbedoTexture,
+  createGlacialIceNormalTexture,
+  createGlacialIceRoughnessTexture,
   createIceRutTexture,
+  createRockAlbedoTexture,
+  createRockNormalTexture,
   createSnowAlbedoTexture,
   createSnowNormalTexture,
+  createSnowRoughnessTexture,
+  createTimberAlbedoTexture,
+  createTimberNormalTexture,
 } from './proceduralTextures';
 
 export interface ObstacleRock {
@@ -50,6 +60,27 @@ export interface CollectibleItem {
   meshIndex: number;
 }
 
+export interface BoostPad {
+  z: number;
+  x: number;
+  halfWidth: number;
+  triggeredCooldown: number;
+}
+
+export interface RollingBoulder {
+  z: number;
+  baseCx: number;
+  amp: number;
+  speed: number;
+  phase: number;
+  radius: number;
+  x: number;
+  y: number;
+  hit: boolean;
+  nearMissed: boolean;
+  mesh: THREE.Mesh;
+}
+
 export interface TrackWorld {
   group: THREE.Group;
   curve: TrackCurveParams;
@@ -57,16 +88,21 @@ export interface TrackWorld {
   rocks: ObstacleRock[];
   ramps: JumpRamp[];
   speedGates: SpeedGate[];
+  boostPads: BoostPad[];
+  rollingBoulders: RollingBoulder[];
   collectibles: CollectibleItem[];
   coinInstanced: THREE.InstancedMesh;
   crystalInstanced: THREE.InstancedMesh;
+  crystalLightAnchors: THREE.Vector3[];
+  lanternLightAnchors: THREE.Vector3[];
   dispose: () => void;
 }
 
 export function buildTrackWorld(
   seedStr: string,
   trackId: TrackModeId,
-  maxAnisotropy: number
+  maxAnisotropy: number,
+  isSoftwareGl = false
 ): TrackWorld {
   const cfg = TRACK_CONFIGS[trackId];
   const trackLength = cfg.length;
@@ -75,10 +111,41 @@ export function buildTrackWorld(
   const curve = getTrackCurveParams(seedStr, trackId);
   const rng = createRng(hashSeed(`${seedStr}_${trackId}_props`));
 
-  // 1. Continuous alpine valley terrain mesh with normal-mapped snow relief
-  const zSegments = 480;
-  const xSegments = 28;
-  const totalWidth = 128;
+  const crystalLightAnchors: THREE.Vector3[] = [];
+  const lanternLightAnchors: THREE.Vector3[] = [];
+
+  // Shared PBR Texture Maps (SRGB albedos + NoColorSpace normals/roughness)
+  const snowTex = createSnowAlbedoTexture(maxAnisotropy);
+  const snowNormalTex = createSnowNormalTexture(maxAnisotropy);
+  const snowRoughnessTex = createSnowRoughnessTexture(maxAnisotropy);
+
+  const glacialAlbedoTex = createGlacialIceAlbedoTexture(maxAnisotropy);
+  const glacialNormalTex = createGlacialIceNormalTexture(maxAnisotropy);
+  const glacialRoughnessTex = createGlacialIceRoughnessTexture(maxAnisotropy);
+
+  const rockAlbedoTex = createRockAlbedoTexture(maxAnisotropy);
+  const rockNormalTex = createRockNormalTexture(maxAnisotropy);
+
+  const timberAlbedoTex = createTimberAlbedoTexture(maxAnisotropy);
+  const timberNormalTex = createTimberNormalTexture(maxAnisotropy);
+
+  disposables.push(
+    snowTex,
+    snowNormalTex,
+    snowRoughnessTex,
+    glacialAlbedoTex,
+    glacialNormalTex,
+    glacialRoughnessTex,
+    rockAlbedoTex,
+    rockNormalTex,
+    timberAlbedoTex,
+    timberNormalTex
+  );
+
+  // 1. Continuous 3-Zone Morphing Alpine Valley Terrain Mesh
+  const zSegments = isSoftwareGl ? 400 : 620;
+  const xSegments = 30;
+  const totalWidth = 132;
   const zStart = -55;
   const zEnd = trackLength + 220;
 
@@ -90,6 +157,18 @@ export function buildTrackWorld(
   const colorSnow = new THREE.Color(cfg.snowCenterColor);
   const colorBank = new THREE.Color(cfg.snowBankColor);
   const colorRidge = new THREE.Color(cfg.snowRidgeColor);
+
+  const canyonCenterCol = new THREE.Color(trackId === 'aurora' ? 0x99e9f2 : 0xdcf7ff);
+  const canyonBankCol = new THREE.Color(0x4cb5d9);
+  const canyonWallCol = new THREE.Color(0x0d3654);
+
+  const villageCenterCol = new THREE.Color(0xf6f0eb);
+  const villageBankCol = new THREE.Color(0x8ba3c9);
+  const villageRidgeCol = new THREE.Color(0x2d344a);
+
+  const tmpCenter = new THREE.Color();
+  const tmpBank = new THREE.Color();
+  const tmpRidge = new THREE.Color();
   const tmpColor = new THREE.Color();
 
   for (let iz = 0; iz <= zSegments; iz++) {
@@ -97,6 +176,26 @@ export function buildTrackWorld(
     const z = zStart + zFrac * (zEnd - zStart);
     const cx = trackCenterX(Math.max(0, z), curve);
     const cy = trackElevationY(z, curve);
+
+    const zp = computeZoneProgress(Math.max(0, z), trackLength, cfg.zoneCutoffs);
+
+    tmpCenter.setRGB(
+      colorSnow.r * zp.plateauWeight + canyonCenterCol.r * zp.canyonWeight + villageCenterCol.r * zp.villageWeight,
+      colorSnow.g * zp.plateauWeight + canyonCenterCol.g * zp.canyonWeight + villageCenterCol.g * zp.villageWeight,
+      colorSnow.b * zp.plateauWeight + canyonCenterCol.b * zp.canyonWeight + villageCenterCol.b * zp.villageWeight
+    );
+
+    tmpBank.setRGB(
+      colorBank.r * zp.plateauWeight + canyonBankCol.r * zp.canyonWeight + villageBankCol.r * zp.villageWeight,
+      colorBank.g * zp.plateauWeight + canyonBankCol.g * zp.canyonWeight + villageBankCol.g * zp.villageWeight,
+      colorBank.b * zp.plateauWeight + canyonBankCol.b * zp.canyonWeight + villageBankCol.b * zp.villageWeight
+    );
+
+    tmpRidge.setRGB(
+      colorRidge.r * zp.plateauWeight + canyonWallCol.r * zp.canyonWeight + villageRidgeCol.r * zp.villageWeight,
+      colorRidge.g * zp.plateauWeight + canyonWallCol.g * zp.canyonWeight + villageRidgeCol.g * zp.villageWeight,
+      colorRidge.b * zp.plateauWeight + canyonWallCol.b * zp.canyonWeight + villageRidgeCol.b * zp.villageWeight
+    );
 
     for (let ix = 0; ix <= xSegments; ix++) {
       const xFrac = ix / xSegments;
@@ -107,12 +206,26 @@ export function buildTrackWorld(
       if (absX <= TRACK_HALF_WIDTH) {
         const tNorm = absX / TRACK_HALF_WIDTH;
         yOffset = Math.pow(tNorm, 2.4) * 1.95;
-        tmpColor.copy(colorSnow).lerp(colorBank, tNorm * 0.34);
+        tmpColor.copy(tmpCenter).lerp(tmpBank, tNorm * 0.36);
       } else {
         const cliffDist = absX - TRACK_HALF_WIDTH;
-        const undulation = Math.sin(z * 0.065 + ix * 1.1) * 1.8;
-        yOffset = 1.95 + Math.pow(cliffDist * 0.24, 1.38) * 3.1 + undulation;
-        tmpColor.copy(colorBank).lerp(colorRidge, Math.min(1, cliffDist / 22));
+        const undulation = Math.sin(z * 0.065 + ix * 1.1) * 1.7;
+        const crag = Math.sin(z * 0.14 + ix * 2.1) * 2.1;
+
+        const plateauY = 1.95 + Math.pow(cliffDist * 0.24, 1.38) * 3.1 + undulation;
+        const canyonY = 1.95 + Math.pow(cliffDist * 0.38, 1.52) * 6.4 + crag;
+        const villageY =
+          1.95 +
+          Math.min(3.4, cliffDist * 0.34) +
+          Math.max(0, cliffDist - 12) * 0.52 +
+          undulation * 0.45;
+
+        yOffset =
+          plateauY * zp.plateauWeight +
+          canyonY * zp.canyonWeight +
+          villageY * zp.villageWeight;
+
+        tmpColor.copy(tmpBank).lerp(tmpRidge, Math.min(1, cliffDist / 20));
       }
 
       positions.push(cx + localX, cy + yOffset, z);
@@ -139,40 +252,42 @@ export function buildTrackWorld(
   terrainGeo.setIndex(indices);
   terrainGeo.computeVertexNormals();
 
-  const snowTex = createSnowAlbedoTexture(maxAnisotropy);
-  const snowNormalTex = createSnowNormalTexture(maxAnisotropy);
   const terrainMat = new THREE.MeshStandardMaterial({
     map: snowTex,
     normalMap: snowNormalTex,
-    normalScale: new THREE.Vector2(0.55, 0.55),
+    normalScale: new THREE.Vector2(0.62, 0.62),
+    roughnessMap: snowRoughnessTex,
     vertexColors: true,
-    roughness: trackId === 'aurora' ? 0.65 : 0.72,
-    metalness: 0.04,
+    roughness: trackId === 'aurora' ? 0.72 : 0.78,
+    metalness: 0.05,
   });
-  disposables.push(terrainGeo, snowTex, snowNormalTex, terrainMat);
+  disposables.push(terrainGeo, terrainMat);
 
   const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
   terrainMesh.receiveShadow = true;
   group.add(terrainMesh);
 
-  // 2. Distant Monumental Alpine Mountain Peaks flanking the valley
-  const peakCount = 58;
-  const peakRockGeo = new THREE.ConeGeometry(34, 68, 6);
+  // 2. Distant Monumental Alpine Mountain Peaks flanking the valley (with PBR granite)
+  const peakCount = isSoftwareGl ? 54 : 78;
+  const peakRockGeo = new THREE.ConeGeometry(34, 68, 7);
   peakRockGeo.translate(0, 34, 0);
-  const peakSnowGeo = new THREE.ConeGeometry(16, 30, 6);
+  const peakSnowGeo = new THREE.ConeGeometry(16.5, 31, 7);
   peakSnowGeo.translate(0, 53, 0);
 
   const peakRockMat = new THREE.MeshStandardMaterial({
-    color: trackId === 'aurora' ? 0x16243d : 0x3b4e6b,
-    roughness: 0.9,
-    metalness: 0.05,
-    flatShading: true,
+    color: trackId === 'aurora' ? 0x20324f : 0x52657e,
+    map: rockAlbedoTex,
+    normalMap: rockNormalTex,
+    normalScale: new THREE.Vector2(0.85, 0.85),
+    roughness: 0.88,
+    metalness: 0.06,
   });
   const peakSnowMat = new THREE.MeshStandardMaterial({
     color: trackId === 'aurora' ? 0x99d5ff : 0xeaf2ff,
+    normalMap: snowNormalTex,
+    normalScale: new THREE.Vector2(0.35, 0.35),
     roughness: 0.65,
     metalness: 0.04,
-    flatShading: true,
   });
   disposables.push(peakRockGeo, peakSnowGeo, peakRockMat, peakSnowMat);
 
@@ -199,9 +314,9 @@ export function buildTrackWorld(
   peakSnowInst.computeBoundingSphere();
   group.add(peakRockInst, peakSnowInst);
 
-  // 3. Gleaming Carved Ice Rut Ribbon
-  const rutSegs = 440;
-  const rutHalfW = 2.1;
+  // 3. Gleaming Carved Ice Rut Ribbon (with glacial normal map & clearcoat)
+  const rutSegs = 560;
+  const rutHalfW = 2.15;
   const rutPos: number[] = [];
   const rutUvs: number[] = [];
   const rutIdx: number[] = [];
@@ -238,15 +353,17 @@ export function buildTrackWorld(
   const rutTex = createIceRutTexture(maxAnisotropy);
   const rutMat = new THREE.MeshPhysicalMaterial({
     map: rutTex,
+    normalMap: glacialNormalTex,
+    normalScale: new THREE.Vector2(0.28, 0.28),
     emissive: trackId === 'aurora' ? 0x2dd4bf : 0x0ea5e9,
-    emissiveIntensity: trackId === 'aurora' ? 0.38 : 0.16,
+    emissiveIntensity: trackId === 'aurora' || trackId === 'canyon' ? 0.34 : 0.16,
     transparent: true,
-    opacity: 0.92,
-    roughness: 0.05,
-    metalness: 0.18,
+    opacity: 0.93,
+    roughness: 0.06,
+    metalness: 0.16,
     clearcoat: 1.0,
     clearcoatRoughness: 0.04,
-    iridescence: 0.4,
+    iridescence: 0.45,
     depthWrite: false,
     polygonOffset: true,
     polygonOffsetFactor: -2,
@@ -258,8 +375,8 @@ export function buildTrackWorld(
   rutMesh.receiveShadow = true;
   group.add(rutMesh);
 
-  // 4. 3-Tier Snow-Dusted Alpine Pine Trees
-  const treeCount = 245;
+  // 4. 3-Tier Snow-Dusted Alpine Pine Trees (mostly Zone 1 Plateau + sparse Village outskirts)
+  const maxTrees = isSoftwareGl ? 200 : 320;
   const trunkGeo = new THREE.CylinderGeometry(0.18, 0.34, 2.3, 7);
   trunkGeo.translate(0, 1.15, 0);
   const cone1Geo = new THREE.ConeGeometry(1.9, 3.3, 8);
@@ -269,7 +386,12 @@ export function buildTrackWorld(
   const cone3Geo = new THREE.ConeGeometry(0.95, 2.4, 8);
   cone3Geo.translate(0, 5.8, 0);
 
-  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x4a3222, roughness: 0.9 });
+  const trunkMat = new THREE.MeshStandardMaterial({
+    color: 0x4a3222,
+    map: timberAlbedoTex,
+    normalMap: timberNormalTex,
+    roughness: 0.9,
+  });
   const pineMat = new THREE.MeshStandardMaterial({ color: 0x1a4736, roughness: 0.78 });
   const snowCapPineMat = new THREE.MeshStandardMaterial({
     color: trackId === 'aurora' ? 0xbae6fd : 0xe2efff,
@@ -277,23 +399,33 @@ export function buildTrackWorld(
   });
   disposables.push(trunkGeo, cone1Geo, cone2Geo, cone3Geo, trunkMat, pineMat, snowCapPineMat);
 
-  const trunkInst = new THREE.InstancedMesh(trunkGeo, trunkMat, treeCount);
-  const cone1Inst = new THREE.InstancedMesh(cone1Geo, pineMat, treeCount);
-  const cone2Inst = new THREE.InstancedMesh(cone2Geo, pineMat, treeCount);
-  const cone3Inst = new THREE.InstancedMesh(cone3Geo, snowCapPineMat, treeCount);
+  const trunkInst = new THREE.InstancedMesh(trunkGeo, trunkMat, maxTrees);
+  const cone1Inst = new THREE.InstancedMesh(cone1Geo, pineMat, maxTrees);
+  const cone2Inst = new THREE.InstancedMesh(cone2Geo, pineMat, maxTrees);
+  const cone3Inst = new THREE.InstancedMesh(cone3Geo, snowCapPineMat, maxTrees);
   cone1Inst.castShadow = true;
   cone2Inst.castShadow = true;
   cone3Inst.castShadow = true;
 
   const tintColor = new THREE.Color();
-  for (let i = 0; i < treeCount; i++) {
-    const z = (i / treeCount) * (trackLength + 90) + (rng() - 0.5) * 14;
+  let placedTrees = 0;
+  for (let i = 0; i < maxTrees * 2 && placedTrees < maxTrees; i++) {
+    const z = (i / (maxTrees * 2)) * (trackLength + 80) + (rng() - 0.5) * 12;
+    const zp = computeZoneProgress(Math.max(0, z), trackLength, cfg.zoneCutoffs);
+    // Keep dense pines out of the deep ice canyon interior, allow outer ridge trees in village
+    if (zp.canyonWeight > 0.55) continue;
+
     const side = i % 2 === 0 ? 1 : -1;
-    const offset = TRACK_HALF_WIDTH + 2.0 + rng() * 24;
+    const minOff = zp.villageWeight > 0.35 ? TRACK_HALF_WIDTH + 13.0 : TRACK_HALF_WIDTH + 2.2;
+    const offset = minOff + rng() * 22;
     const cx = trackCenterX(Math.max(0, z), curve);
     const wx = cx + side * offset;
     const cliffDist = offset - TRACK_HALF_WIDTH;
-    const wy = trackElevationY(z, curve) + 1.85 + Math.pow(cliffDist * 0.24, 1.38) * 2.75;
+    const wy =
+      trackElevationY(z, curve) +
+      (zp.villageWeight > 0.35
+        ? 1.95 + Math.min(3.4, cliffDist * 0.34) + Math.max(0, cliffDist - 12) * 0.52
+        : 1.85 + Math.pow(cliffDist * 0.24, 1.38) * 2.75);
     const scale = 0.88 + rng() * 0.62;
 
     dummy.position.set(wx, wy, z);
@@ -301,23 +433,458 @@ export function buildTrackWorld(
     dummy.scale.set(scale, scale, scale);
     dummy.updateMatrix();
 
-    trunkInst.setMatrixAt(i, dummy.matrix);
-    cone1Inst.setMatrixAt(i, dummy.matrix);
-    cone2Inst.setMatrixAt(i, dummy.matrix);
-    cone3Inst.setMatrixAt(i, dummy.matrix);
+    trunkInst.setMatrixAt(placedTrees, dummy.matrix);
+    cone1Inst.setMatrixAt(placedTrees, dummy.matrix);
+    cone2Inst.setMatrixAt(placedTrees, dummy.matrix);
+    cone3Inst.setMatrixAt(placedTrees, dummy.matrix);
 
     tintColor.setHSL(0.42 + (rng() - 0.5) * 0.04, 0.44, 0.19 + rng() * 0.08);
-    cone1Inst.setColorAt(i, tintColor);
-    cone2Inst.setColorAt(i, tintColor);
+    cone1Inst.setColorAt(placedTrees, tintColor);
+    cone2Inst.setColorAt(placedTrees, tintColor);
+    placedTrees++;
   }
+  trunkInst.count = placedTrees;
+  cone1Inst.count = placedTrees;
+  cone2Inst.count = placedTrees;
+  cone3Inst.count = placedTrees;
   trunkInst.computeBoundingSphere();
   cone1Inst.computeBoundingSphere();
   cone2Inst.computeBoundingSphere();
   cone3Inst.computeBoundingSphere();
   group.add(trunkInst, cone1Inst, cone2Inst, cone3Inst);
 
-  // 5. Slalom Gate Flags lining track shoulders
-  const gateCount = 48;
+  // =========================================================================
+  // ZONE 2 BIOME: Ice Canyon Cliffs, Translucent Glacial Arches & Crystal Caves
+  // =========================================================================
+  const glacialIceMat = new THREE.MeshPhysicalMaterial({
+    map: glacialAlbedoTex,
+    normalMap: glacialNormalTex,
+    normalScale: new THREE.Vector2(0.95, 0.95),
+    roughnessMap: glacialRoughnessTex,
+    roughness: 0.18,
+    metalness: 0.08,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.06,
+    iridescence: 0.42,
+    transparent: true,
+    opacity: 0.92,
+  });
+  const crystalShardMat = new THREE.MeshPhysicalMaterial({
+    color: 0x67e8f9,
+    emissive: 0x06b6d4,
+    emissiveIntensity: 1.45,
+    roughness: 0.08,
+    metalness: 0.12,
+    clearcoat: 1.0,
+    iridescence: 0.65,
+  });
+  const crystalBaseMat = new THREE.MeshStandardMaterial({
+    color: 0x2a3b4e,
+    map: rockAlbedoTex,
+    normalMap: rockNormalTex,
+    roughness: 0.88,
+  });
+  disposables.push(glacialIceMat, crystalShardMat, crystalBaseMat);
+
+  // 4A. Faceted Glacial Ice Spires & Canyon Buttresses flanking Zone 2
+  const spireMax = isSoftwareGl ? 88 : 152;
+  const spireGeo = new THREE.ConeGeometry(3.4, 15.5, 6);
+  spireGeo.translate(0, 7.2, 0);
+  disposables.push(spireGeo);
+
+  const spireInst = new THREE.InstancedMesh(spireGeo, glacialIceMat, spireMax);
+  spireInst.castShadow = true;
+  spireInst.receiveShadow = true;
+
+  let spireIdx = 0;
+  const [c1Frac, c2Frac] = cfg.zoneCutoffs;
+  const canyonStartZ = c1Frac * trackLength;
+  const canyonEndZ = c2Frac * trackLength;
+  const canyonSpan = Math.max(180, canyonEndZ - canyonStartZ);
+
+  for (let i = 0; i < spireMax; i++) {
+    const z = canyonStartZ - 20 + (i / spireMax) * (canyonSpan + 40);
+    const side = i % 2 === 0 ? 1 : -1;
+    const offset = TRACK_HALF_WIDTH + 1.4 + rng() * 11.5;
+    const cx = trackCenterX(z, curve);
+    const wx = cx + side * offset;
+    const cliffDist = offset - TRACK_HALF_WIDTH;
+    const wy = trackElevationY(z, curve) + 1.8 + Math.pow(cliffDist * 0.36, 1.45) * 4.2;
+    const scaleY = 0.85 + rng() * 0.95;
+    const scaleXZ = 0.75 + rng() * 0.75;
+
+    dummy.position.set(wx, wy - 1.5, z);
+    dummy.rotation.set((rng() - 0.5) * 0.2, rng() * Math.PI * 2, -side * (0.1 + rng() * 0.14));
+    dummy.scale.set(scaleXZ, scaleY, scaleXZ);
+    dummy.updateMatrix();
+    spireInst.setMatrixAt(spireIdx++, dummy.matrix);
+  }
+  spireInst.count = spireIdx;
+  spireInst.computeBoundingSphere();
+  group.add(spireInst);
+
+  // 4B. Glowing Cave Crystal Clusters lining canyon walls (Composite: granite base + twin shards)
+  const clusterMax = isSoftwareGl ? 42 : 70;
+  const cBaseGeo = new THREE.DodecahedronGeometry(1.05, 0);
+  const shardMainGeo = new THREE.ConeGeometry(0.45, 3.1, 5);
+  shardMainGeo.translate(0, 1.55, 0);
+  const shardSideGeo = new THREE.ConeGeometry(0.32, 2.2, 5);
+  shardSideGeo.translate(0, 1.1, 0);
+  disposables.push(cBaseGeo, shardMainGeo, shardSideGeo);
+
+  const cBaseInst = new THREE.InstancedMesh(cBaseGeo, crystalBaseMat, clusterMax);
+  const shardMainInst = new THREE.InstancedMesh(shardMainGeo, crystalShardMat, clusterMax);
+  const shardSideInst = new THREE.InstancedMesh(shardSideGeo, crystalShardMat, clusterMax);
+
+  let clusterIdx = 0;
+  for (let i = 0; i < clusterMax; i++) {
+    const z = canyonStartZ + 12 + (i / clusterMax) * (canyonSpan - 24);
+    const side = i % 2 === 0 ? 1 : -1;
+    const offset = TRACK_HALF_WIDTH + 0.5 + rng() * 3.8;
+    const cx = trackCenterX(z, curve);
+    const wx = cx + side * offset;
+    const wy = trackElevationY(z, curve) + 2.1 + rng() * 1.4;
+    const sc = 0.85 + rng() * 0.55;
+
+    dummy.position.set(wx, wy, z);
+    dummy.rotation.set(0, rng() * Math.PI * 2, 0);
+    dummy.scale.set(sc * 1.1, sc * 0.75, sc);
+    dummy.updateMatrix();
+    cBaseInst.setMatrixAt(clusterIdx, dummy.matrix);
+
+    dummy.position.set(wx, wy + 0.25, z);
+    dummy.rotation.set((rng() - 0.5) * 0.28, rng() * Math.PI, -side * (0.28 + rng() * 0.18));
+    dummy.scale.set(sc, sc, sc);
+    dummy.updateMatrix();
+    shardMainInst.setMatrixAt(clusterIdx, dummy.matrix);
+
+    dummy.position.set(wx - side * 0.35, wy + 0.15, z + 0.4);
+    dummy.rotation.set(0.35, rng() * Math.PI, -side * 0.52);
+    dummy.scale.set(sc * 0.9, sc * 0.9, sc * 0.9);
+    dummy.updateMatrix();
+    shardSideInst.setMatrixAt(clusterIdx, dummy.matrix);
+
+    tintColor.setHex(i % 3 === 0 ? 0x38bdf8 : i % 3 === 1 ? 0x2dd4bf : 0xa78bfa);
+    shardMainInst.setColorAt(clusterIdx, tintColor);
+    shardSideInst.setColorAt(clusterIdx, tintColor);
+
+    if (i % 3 === 0) {
+      crystalLightAnchors.push(new THREE.Vector3(wx - side * 2.2, wy + 1.8, z));
+    }
+    clusterIdx++;
+  }
+  cBaseInst.count = clusterIdx;
+  shardMainInst.count = clusterIdx;
+  shardSideInst.count = clusterIdx;
+  cBaseInst.computeBoundingSphere();
+  shardMainInst.computeBoundingSphere();
+  shardSideInst.computeBoundingSphere();
+  group.add(cBaseInst, shardMainInst, shardSideInst);
+
+  // 4C. Monumental Ice Cave Spanning Arches inside Zone 2
+  const iceArchCount = trackId === 'canyon' ? 10 : 6;
+  const icePillarGeo = new THREE.CylinderGeometry(1.7, 2.7, 13.5, 7);
+  const iceBeamGeo = new THREE.BoxGeometry(34, 3.2, 4.4);
+  const icicleGeo = new THREE.ConeGeometry(0.45, 2.6, 5);
+  const archCrystalGeo = new THREE.OctahedronGeometry(0.95, 0);
+  disposables.push(icePillarGeo, iceBeamGeo, icicleGeo, archCrystalGeo);
+
+  for (let i = 0; i < iceArchCount; i++) {
+    const az = canyonStartZ + ((i + 0.5) / iceArchCount) * canyonSpan;
+    const cx = trackCenterX(az, curve);
+    const cy = trackElevationY(az, curve);
+
+    const caveArch = new THREE.Group();
+    caveArch.position.set(cx, cy, az);
+
+    [-15.4, 15.4].forEach((px, pIdx) => {
+      const pillar = new THREE.Mesh(icePillarGeo, glacialIceMat);
+      pillar.position.set(px, 6.2, 0);
+      pillar.rotation.z = pIdx === 0 ? -0.14 : 0.14;
+      pillar.castShadow = true;
+      caveArch.add(pillar);
+
+      const node = new THREE.Mesh(archCrystalGeo, crystalShardMat);
+      node.position.set(px + (pIdx === 0 ? 1.8 : -1.8), 4.8, 0);
+      caveArch.add(node);
+    });
+
+    const span = new THREE.Mesh(iceBeamGeo, glacialIceMat);
+    span.position.set(0, 12.2, 0);
+    span.castShadow = true;
+    caveArch.add(span);
+
+    // Hanging icicles underneath the arch ceiling
+    for (let k = -3; k <= 3; k++) {
+      const icicle = new THREE.Mesh(icicleGeo, glacialIceMat);
+      icicle.position.set(k * 3.8, 9.6 - Math.abs(k % 2) * 0.4, (k % 2) * 0.8);
+      icicle.rotation.x = Math.PI;
+      caveArch.add(icicle);
+    }
+
+    crystalLightAnchors.push(new THREE.Vector3(cx, cy + 7.5, az));
+    group.add(caveArch);
+  }
+
+  // =========================================================================
+  // ZONE 3 BIOME: Alpine Timber Village, Warm Lanterns & Wooden Slalom Arches
+  // =========================================================================
+  const villageStartZ = c2Frac * trackLength;
+  const villageEndZ = trackLength - 45;
+  const villageSpan = Math.max(200, villageEndZ - villageStartZ);
+
+  const timberMat = new THREE.MeshStandardMaterial({
+    map: timberAlbedoTex,
+    normalMap: timberNormalTex,
+    normalScale: new THREE.Vector2(0.8, 0.8),
+    roughness: 0.78,
+    metalness: 0.05,
+  });
+  const roofDarkMat = new THREE.MeshStandardMaterial({
+    color: 0x3b2618,
+    normalMap: timberNormalTex,
+    roughness: 0.85,
+  });
+  const roofSnowMat = new THREE.MeshStandardMaterial({
+    color: 0xf4f8ff,
+    normalMap: snowNormalTex,
+    roughness: 0.65,
+  });
+  const warmGlassMat = new THREE.MeshStandardMaterial({
+    color: 0xffdca8,
+    emissive: 0xff9f2e,
+    emissiveIntensity: 1.85,
+    roughness: 0.18,
+  });
+  const stoneChimneyMat = new THREE.MeshStandardMaterial({
+    color: 0x64748b,
+    map: rockAlbedoTex,
+    normalMap: rockNormalTex,
+    roughness: 0.9,
+  });
+  const lanternHaloMat = new THREE.MeshBasicMaterial({
+    color: 0xffb84d,
+    transparent: true,
+    opacity: 0.34,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  disposables.push(
+    timberMat,
+    roofDarkMat,
+    roofSnowMat,
+    warmGlassMat,
+    stoneChimneyMat,
+    lanternHaloMat
+  );
+
+  // 5A. Composite Alpine Timber Chalets flanking Zone 3 (5 InstancedMesh parts)
+  const chaletMax = isSoftwareGl ? 26 : 42;
+  const chaletBodyGeo = new THREE.BoxGeometry(6.8, 4.4, 7.8);
+  chaletBodyGeo.translate(0, 2.2, 0);
+  const chaletRoofGeo = new THREE.ConeGeometry(6.2, 3.6, 4);
+  chaletRoofGeo.rotateY(Math.PI / 4);
+  chaletRoofGeo.translate(0, 6.0, 0);
+  const chaletSnowRoofGeo = new THREE.ConeGeometry(6.35, 1.9, 4);
+  chaletSnowRoofGeo.rotateY(Math.PI / 4);
+  chaletSnowRoofGeo.translate(0, 6.95, 0);
+  const chaletWinGeo = new THREE.BoxGeometry(7.02, 1.5, 4.8);
+  chaletWinGeo.translate(0, 2.35, 0);
+  const chimneyGeo = new THREE.BoxGeometry(1.1, 2.6, 1.1);
+  chimneyGeo.translate(1.8, 6.9, -1.6);
+  const chaletSmokeGeo = new THREE.SphereGeometry(0.95, 8, 6);
+  chaletSmokeGeo.translate(1.9, 9.2, -1.5);
+  const chaletSmokeMat = new THREE.MeshBasicMaterial({
+    color: 0xe2e8f0,
+    transparent: true,
+    opacity: 0.24,
+    depthWrite: false,
+  });
+  const firewoodGeo = new THREE.BoxGeometry(1.4, 0.85, 2.2);
+  firewoodGeo.translate(4.1, 0.42, 0.8);
+  disposables.push(
+    chaletBodyGeo,
+    chaletRoofGeo,
+    chaletSnowRoofGeo,
+    chaletWinGeo,
+    chimneyGeo,
+    chaletSmokeGeo,
+    chaletSmokeMat,
+    firewoodGeo
+  );
+
+  const chaletBodyInst = new THREE.InstancedMesh(chaletBodyGeo, timberMat, chaletMax);
+  const chaletRoofInst = new THREE.InstancedMesh(chaletRoofGeo, roofDarkMat, chaletMax);
+  const chaletSnowInst = new THREE.InstancedMesh(chaletSnowRoofGeo, roofSnowMat, chaletMax);
+  const chaletWinInst = new THREE.InstancedMesh(chaletWinGeo, warmGlassMat, chaletMax);
+  const chaletChimneyInst = new THREE.InstancedMesh(chimneyGeo, stoneChimneyMat, chaletMax);
+  const chaletSmokeInst = new THREE.InstancedMesh(chaletSmokeGeo, chaletSmokeMat, chaletMax);
+  const chaletWoodInst = new THREE.InstancedMesh(firewoodGeo, roofDarkMat, chaletMax);
+  chaletBodyInst.castShadow = true;
+  chaletRoofInst.castShadow = true;
+
+  for (let i = 0; i < chaletMax; i++) {
+    const z = villageStartZ + 18 + (i / chaletMax) * (villageSpan - 30);
+    const side = i % 2 === 0 ? 1 : -1;
+    const offset = TRACK_HALF_WIDTH + 6.2 + rng() * 5.2;
+    const cx = trackCenterX(z, curve);
+    const wx = cx + side * offset;
+    const cliffDist = offset - TRACK_HALF_WIDTH;
+    const wy =
+      trackElevationY(z, curve) +
+      1.95 +
+      Math.min(3.4, cliffDist * 0.34) +
+      Math.max(0, cliffDist - 12) * 0.52;
+    const sc = 0.88 + rng() * 0.34;
+
+    dummy.position.set(wx, wy - 0.5, z);
+    dummy.rotation.set(0, side > 0 ? -0.14 : 0.14, 0);
+    dummy.scale.set(sc, sc, sc);
+    dummy.updateMatrix();
+
+    chaletBodyInst.setMatrixAt(i, dummy.matrix);
+    chaletRoofInst.setMatrixAt(i, dummy.matrix);
+    chaletSnowInst.setMatrixAt(i, dummy.matrix);
+    chaletWinInst.setMatrixAt(i, dummy.matrix);
+    chaletChimneyInst.setMatrixAt(i, dummy.matrix);
+    chaletSmokeInst.setMatrixAt(i, dummy.matrix);
+    chaletWoodInst.setMatrixAt(i, dummy.matrix);
+  }
+  chaletBodyInst.computeBoundingSphere();
+  chaletRoofInst.computeBoundingSphere();
+  chaletSnowInst.computeBoundingSphere();
+  chaletWinInst.computeBoundingSphere();
+  chaletChimneyInst.computeBoundingSphere();
+  chaletSmokeInst.computeBoundingSphere();
+  chaletWoodInst.computeBoundingSphere();
+  group.add(
+    chaletBodyInst,
+    chaletRoofInst,
+    chaletSnowInst,
+    chaletWinInst,
+    chaletChimneyInst,
+    chaletSmokeInst,
+    chaletWoodInst
+  );
+
+  // 5B. Alpine Street Lantern Posts & Timber Fence Rails lining Zone 3 track edges
+  const lampCount = isSoftwareGl ? 34 : 54;
+  const lampPostGeo = new THREE.CylinderGeometry(0.14, 0.18, 4.1, 8);
+  lampPostGeo.translate(0, 2.05, 0);
+  const lampArmGeo = new THREE.BoxGeometry(1.1, 0.14, 0.14);
+  lampArmGeo.translate(0.45, 3.95, 0);
+  const lampGlobeGeo = new THREE.SphereGeometry(0.32, 10, 8);
+  lampGlobeGeo.translate(0.9, 3.65, 0);
+  const lampHaloGeo = new THREE.SphereGeometry(0.95, 10, 8);
+  lampHaloGeo.translate(0.9, 3.65, 0);
+  const fenceGeo = new THREE.BoxGeometry(0.18, 0.72, 6.2);
+  fenceGeo.translate(0, 0.55, 0);
+  disposables.push(lampPostGeo, lampArmGeo, lampGlobeGeo, lampHaloGeo, fenceGeo);
+
+  const lampPostInst = new THREE.InstancedMesh(lampPostGeo, timberMat, lampCount);
+  const lampArmInst = new THREE.InstancedMesh(lampArmGeo, timberMat, lampCount);
+  const lampGlobeInst = new THREE.InstancedMesh(lampGlobeGeo, warmGlassMat, lampCount);
+  const lampHaloInst = new THREE.InstancedMesh(lampHaloGeo, lanternHaloMat, lampCount);
+  const fenceInst = new THREE.InstancedMesh(fenceGeo, timberMat, lampCount);
+
+  for (let i = 0; i < lampCount; i++) {
+    const z = villageStartZ + 8 + (i / lampCount) * (villageSpan - 12);
+    const side = i % 2 === 0 ? 1 : -1;
+    const localX = side * (TRACK_HALF_WIDTH + 0.75);
+    const cx = trackCenterX(z, curve);
+    const wx = cx + localX;
+    const wy = trackElevationY(z, curve) + 1.95;
+
+    dummy.position.set(wx, wy, z);
+    dummy.rotation.set(0, side > 0 ? Math.PI : 0, 0);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+
+    lampPostInst.setMatrixAt(i, dummy.matrix);
+    lampArmInst.setMatrixAt(i, dummy.matrix);
+    lampGlobeInst.setMatrixAt(i, dummy.matrix);
+    lampHaloInst.setMatrixAt(i, dummy.matrix);
+    fenceInst.setMatrixAt(i, dummy.matrix);
+
+    if (i % 3 === 0) {
+      lanternLightAnchors.push(new THREE.Vector3(wx - side * 0.9, wy + 3.65, z));
+    }
+  }
+  lampPostInst.computeBoundingSphere();
+  lampArmInst.computeBoundingSphere();
+  lampGlobeInst.computeBoundingSphere();
+  lampHaloInst.computeBoundingSphere();
+  fenceInst.computeBoundingSphere();
+  group.add(lampPostInst, lampArmInst, lampGlobeInst, lampHaloInst, fenceInst);
+
+  // 5C. Spanning Carved Wooden Village Archways with Hanging Lanterns & Alpine Pennants
+  const villageArchCount = trackId === 'village' ? 8 : 5;
+  const vPostGeo = new THREE.BoxGeometry(0.85, 8.8, 0.85);
+  const vBeamGeo = new THREE.BoxGeometry(31.5, 1.05, 1.15);
+  const vRoofCapGeo = new THREE.BoxGeometry(32.2, 0.42, 1.45);
+  const vHangLanternGeo = new THREE.CylinderGeometry(0.32, 0.24, 0.68, 8);
+  const vHangHaloGeo = new THREE.SphereGeometry(1.15, 10, 8);
+  const pennantGeo = new THREE.ConeGeometry(0.45, 0.95, 3);
+  const pennantRedMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.55 });
+  const pennantGoldMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.45 });
+  disposables.push(
+    vPostGeo,
+    vBeamGeo,
+    vRoofCapGeo,
+    vHangLanternGeo,
+    vHangHaloGeo,
+    pennantGeo,
+    pennantRedMat,
+    pennantGoldMat
+  );
+
+  for (let i = 0; i < villageArchCount; i++) {
+    const az = villageStartZ + ((i + 0.55) / villageArchCount) * (villageSpan - 30);
+    const cx = trackCenterX(az, curve);
+    const cy = trackElevationY(az, curve);
+
+    const vArch = new THREE.Group();
+    vArch.position.set(cx, cy, az);
+
+    [-14.6, 14.6].forEach((px) => {
+      const post = new THREE.Mesh(vPostGeo, timberMat);
+      post.position.set(px, 5.2, 0);
+      post.castShadow = true;
+      vArch.add(post);
+    });
+
+    const beam = new THREE.Mesh(vBeamGeo, timberMat);
+    beam.position.set(0, 9.2, 0);
+    beam.castShadow = true;
+    vArch.add(beam);
+
+    const snowCap = new THREE.Mesh(vRoofCapGeo, roofSnowMat);
+    snowCap.position.set(0, 9.85, 0);
+    vArch.add(snowCap);
+
+    [-7.5, 7.5].forEach((lx) => {
+      const lGlass = new THREE.Mesh(vHangLanternGeo, warmGlassMat);
+      lGlass.position.set(lx, 8.2, 0);
+      vArch.add(lGlass);
+
+      const halo = new THREE.Mesh(vHangHaloGeo, lanternHaloMat);
+      halo.position.set(lx, 8.2, 0);
+      vArch.add(halo);
+    });
+
+    for (let p = -5; p <= 5; p++) {
+      const pen = new THREE.Mesh(pennantGeo, p % 2 === 0 ? pennantRedMat : pennantGoldMat);
+      pen.position.set(p * 2.1, 8.25, 0.4);
+      pen.rotation.x = Math.PI;
+      vArch.add(pen);
+    }
+
+    lanternLightAnchors.push(new THREE.Vector3(cx, cy + 7.2, az));
+    group.add(vArch);
+  }
+
+  // 5. Slalom Gate Flags lining track shoulders (Plateau + outer guides)
+  const gateCount = 66;
   const poleGeo = new THREE.CylinderGeometry(0.06, 0.06, 2.6, 8);
   poleGeo.translate(0, 1.3, 0);
   const flagGeo = new THREE.BoxGeometry(0.75, 0.46, 0.04);
@@ -326,7 +893,7 @@ export function buildTrackWorld(
   const poleMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.4 });
   const flagMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
-    emissive: trackId === 'aurora' ? 0x1e293b : 0x000000,
+    emissive: trackId === 'aurora' || trackId === 'canyon' ? 0x1e293b : 0x000000,
     roughness: 0.5,
   });
   disposables.push(poleGeo, flagGeo, poleMat, flagMat);
@@ -363,7 +930,7 @@ export function buildTrackWorld(
   const rampMat = new THREE.MeshPhysicalMaterial({
     color: 0x0369a1,
     emissive: 0x0284c7,
-    emissiveIntensity: trackId === 'aurora' ? 0.75 : 0.4,
+    emissiveIntensity: trackId === 'aurora' || trackId === 'canyon' ? 0.75 : 0.4,
     roughness: 0.25,
     metalness: 0.25,
     clearcoat: 0.7,
@@ -416,21 +983,24 @@ export function buildTrackWorld(
     });
   }
 
-  // 7. Snow-Capped Granite Boulders
+  // 7. Snow-Capped PBR Granite Boulders
   const rocks: ObstacleRock[] = [];
   const rockGeo = new THREE.DodecahedronGeometry(1.1, 1);
   const rockCapGeo = new THREE.SphereGeometry(0.88, 8, 6, 0, Math.PI * 2, 0, Math.PI * 0.52);
   const rockMat = new THREE.MeshStandardMaterial({
-    color: 0x475569,
-    roughness: 0.86,
+    color: 0x64748b,
+    map: rockAlbedoTex,
+    normalMap: rockNormalTex,
+    normalScale: new THREE.Vector2(0.9, 0.9),
+    roughness: 0.85,
     metalness: 0.08,
-    flatShading: true,
   });
   const rockCapMat = new THREE.MeshStandardMaterial({
     color: trackId === 'aurora' ? 0xcbe4ff : 0xf1f5f9,
-    roughness: 0.7,
+    normalMap: snowNormalTex,
+    normalScale: new THREE.Vector2(0.4, 0.4),
+    roughness: 0.68,
     metalness: 0.02,
-    flatShading: true,
   });
 
   const rockCount = cfg.rockCount;
@@ -442,7 +1012,7 @@ export function buildTrackWorld(
   disposables.push(rockGeo, rockCapGeo, rockMat, rockCapMat);
 
   let placedRocks = 0;
-  for (let attempt = 0; attempt < 260 && placedRocks < rockCount; attempt++) {
+  for (let attempt = 0; attempt < 420 && placedRocks < rockCount; attempt++) {
     const z = 140 + rng() * (trackLength - 240);
     if (ramps.some((r) => Math.abs(r.z - z) < 28)) continue;
 
@@ -468,7 +1038,7 @@ export function buildTrackWorld(
     dummy.updateMatrix();
     rockCapInst.setMatrixAt(placedRocks, dummy.matrix);
 
-    tintColor.setHex(rng() > 0.4 ? 0x64748b : 0x475569);
+    tintColor.setHex(rng() > 0.4 ? 0x7c8ea3 : 0x526378);
     rockInst.setColorAt(placedRocks, tintColor);
 
     rocks.push({
@@ -503,15 +1073,15 @@ export function buildTrackWorld(
   const crystalMat = new THREE.MeshPhysicalMaterial({
     color: trackId === 'aurora' ? 0x2dd4bf : 0x38bdf8,
     emissive: trackId === 'aurora' ? 0x0d9488 : 0x0284c7,
-    emissiveIntensity: trackId === 'aurora' ? 1.15 : 0.75,
+    emissiveIntensity: trackId === 'aurora' || trackId === 'canyon' ? 1.15 : 0.75,
     metalness: 0.25,
     roughness: 0.08,
     clearcoat: 1.0,
     iridescence: 0.6,
   });
 
-  const maxCoins = 72;
-  const maxCrystals = 28;
+  const maxCoins = 104;
+  const maxCrystals = 40;
   const coinInstanced = new THREE.InstancedMesh(coinGeo, coinMat, maxCoins);
   const crystalInstanced = new THREE.InstancedMesh(crystalGeo, crystalMat, maxCrystals);
   disposables.push(coinGeo, coinMat, crystalGeo, crystalMat);
@@ -575,45 +1145,68 @@ export function buildTrackWorld(
   crystalInstanced.frustumCulled = false;
   group.add(coinInstanced, crystalInstanced);
 
-  // 9. Finish Archway
+  // 9. Grand Alpine Finish Pavilion («ФИНИШ · ЛЕДЯНОЙ ЖЕЛОБ»)
   const finCx = trackCenterX(trackLength, curve);
   const finY = trackElevationY(trackLength, curve);
   const archGroup = new THREE.Group();
   archGroup.position.set(finCx, finY, trackLength);
 
-  const postGeo = new THREE.CylinderGeometry(0.42, 0.48, 8.6, 12);
+  const postGeo = new THREE.CylinderGeometry(0.45, 0.54, 9.2, 12);
   const postMat = new THREE.MeshPhysicalMaterial({
     color: 0xe11d48,
     roughness: 0.28,
     metalness: 0.35,
     clearcoat: 0.6,
   });
-  const bannerGeo = new THREE.BoxGeometry(27, 2.3, 0.72);
+  const bannerTex = createFinishBannerTexture(maxAnisotropy);
+  const bannerGeo = new THREE.BoxGeometry(27, 2.7, 0.8);
   const bannerMat = new THREE.MeshStandardMaterial({
-    color: 0x0f172a,
-    emissive: 0x0ea5e9,
-    emissiveIntensity: 0.65,
-    roughness: 0.25,
+    map: bannerTex,
+    emissive: 0xffffff,
+    emissiveMap: bannerTex,
+    emissiveIntensity: 0.45,
+    roughness: 0.28,
   });
   const finLineGeo = new THREE.PlaneGeometry(25, 1.8);
   finLineGeo.rotateX(-Math.PI / 2);
   const finLineMat = new THREE.MeshBasicMaterial({
     color: 0xfacc15,
     transparent: true,
-    opacity: 0.9,
+    opacity: 0.92,
     polygonOffset: true,
     polygonOffsetFactor: -3,
   });
-  disposables.push(postGeo, postMat, bannerGeo, bannerMat, finLineGeo, finLineMat);
+  const standGeo = new THREE.BoxGeometry(4.2, 3.4, 16);
+  const beaconGeo = new THREE.SphereGeometry(0.55, 10, 8);
+  disposables.push(
+    postGeo,
+    postMat,
+    bannerTex,
+    bannerGeo,
+    bannerMat,
+    finLineGeo,
+    finLineMat,
+    standGeo,
+    beaconGeo
+  );
 
   [-13, 13].forEach((px) => {
     const post = new THREE.Mesh(postGeo, postMat);
-    post.position.set(px, 4.3, 0);
+    post.position.set(px, 4.6, 0);
     post.castShadow = true;
     archGroup.add(post);
+
+    const beacon = new THREE.Mesh(beaconGeo, warmGlassMat);
+    beacon.position.set(px, 9.4, 0);
+    archGroup.add(beacon);
+
+    const stand = new THREE.Mesh(standGeo, timberMat);
+    stand.position.set(px * 1.38, 2.2, -3.5);
+    stand.castShadow = true;
+    archGroup.add(stand);
   });
   const banner = new THREE.Mesh(bannerGeo, bannerMat);
-  banner.position.set(0, 7.9, 0);
+  banner.position.set(0, 8.2, 0);
   archGroup.add(banner);
 
   const finLine = new THREE.Mesh(finLineGeo, finLineMat);
@@ -656,6 +1249,100 @@ export function buildTrackWorld(
     speedGates.push({ z: gz, x: wx, halfWidth: 2.55, passed: false });
   }
 
+  // 11. Turbo Ice Boost Pads (glowing cyan-gold chevron plates)
+  const boostPads: BoostPad[] = [];
+  const padGeo = new THREE.PlaneGeometry(3.4, 5.2);
+  padGeo.rotateX(-Math.PI / 2);
+  const padMat = new THREE.MeshStandardMaterial({
+    color: 0x38bdf8,
+    emissive: 0x0ea5e9,
+    emissiveIntensity: 1.55,
+    roughness: 0.1,
+    metalness: 0.3,
+    transparent: true,
+    opacity: 0.88,
+    polygonOffset: true,
+    polygonOffsetFactor: -3,
+  });
+  const padChevronGeo = new THREE.BoxGeometry(2.6, 0.08, 0.35);
+  const padChevronMat = new THREE.MeshStandardMaterial({
+    color: 0xfacc15,
+    emissive: 0xf59e0b,
+    emissiveIntensity: 1.4,
+  });
+  disposables.push(padGeo, padMat, padChevronGeo, padChevronMat);
+
+  for (let bz = 210; bz < trackLength - 190; bz += trackId === 'canyon' ? 300 : 360) {
+    const cx = trackCenterX(bz, curve);
+    const rutX = iceRutOffsetX(bz, curve);
+    const sideDir = rutX >= 0 ? -1 : 1;
+    const localX = THREE.MathUtils.clamp(
+      sideDir * (4.5 + rng() * 4.5),
+      -TRACK_HALF_WIDTH + 3,
+      TRACK_HALF_WIDTH - 3
+    );
+    const wx = cx + localX;
+    const wy = trackElevationY(bz, curve) + Math.pow(Math.abs(localX) / TRACK_HALF_WIDTH, 2.4) * 1.95;
+
+    const padGroup = new THREE.Group();
+    padGroup.position.set(wx, wy + 0.1, bz);
+    padGroup.rotation.x = cfg.slope;
+
+    const plate = new THREE.Mesh(padGeo, padMat);
+    padGroup.add(plate);
+
+    [-1.4, 0, 1.4].forEach((cz) => {
+      const bar = new THREE.Mesh(padChevronGeo, padChevronMat);
+      bar.position.set(0, 0.06, cz);
+      padGroup.add(bar);
+    });
+
+    group.add(padGroup);
+    boostPads.push({ z: bz, x: wx, halfWidth: 2.1, triggeredCooldown: 0 });
+  }
+
+  // 12. Dynamic Rolling Snow Boulders (moving obstacles across the slope)
+  const rollingBoulders: RollingBoulder[] = [];
+  const snowballGeo = new THREE.IcosahedronGeometry(1.32, 1);
+  const snowballMat = new THREE.MeshStandardMaterial({
+    color: trackId === 'aurora' ? 0xdbeafe : 0xf8fafc,
+    normalMap: snowNormalTex,
+    normalScale: new THREE.Vector2(0.55, 0.55),
+    emissive: trackId === 'aurora' ? 0x1e3a8a : 0x000000,
+    emissiveIntensity: 0.25,
+    roughness: 0.72,
+    metalness: 0.04,
+  });
+  disposables.push(snowballGeo, snowballMat);
+
+  const rollingCount =
+    trackId === 'peak' ? 10 : trackId === 'canyon' || trackId === 'aurora' ? 8 : 6;
+  for (let i = 0; i < rollingCount; i++) {
+    const rz = 420 + (i / rollingCount) * (trackLength - 620);
+    if (ramps.some((r) => Math.abs(r.z - rz) < 35)) continue;
+    const cx = trackCenterX(rz, curve);
+    const wy = trackElevationY(rz, curve);
+    const mesh = new THREE.Mesh(snowballGeo, snowballMat);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.position.set(cx, wy + 1.25, rz);
+    group.add(mesh);
+
+    rollingBoulders.push({
+      z: rz,
+      baseCx: cx,
+      amp: 7.5 + rng() * 3.5,
+      speed: (1.35 + rng() * 0.7) * (trackId === 'peak' ? 1.2 : 1.0),
+      phase: rng() * Math.PI * 2,
+      radius: 1.32,
+      x: cx,
+      y: wy + 1.25,
+      hit: false,
+      nearMissed: false,
+      mesh,
+    });
+  }
+
   return {
     group,
     curve,
@@ -663,9 +1350,13 @@ export function buildTrackWorld(
     rocks,
     ramps,
     speedGates,
+    boostPads,
+    rollingBoulders,
     collectibles,
     coinInstanced,
     crystalInstanced,
+    crystalLightAnchors,
+    lanternLightAnchors,
     dispose: () => {
       disposables.forEach((d) => d.dispose());
     },

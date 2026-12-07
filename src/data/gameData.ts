@@ -8,20 +8,59 @@ import {
   SledSkinId,
   TrackConfig,
   TrackModeId,
+  ZonePhase,
 } from '../types/game';
 
 export const TRACK_LENGTH = 2600;
 export const TRACK_HALF_WIDTH = 14.5;
 
+export const ZONE_LABELS: Record<ZonePhase, string> = {
+  plateau: 'Высокогорное плато',
+  canyon: 'Ледяной каньон',
+  village: 'Альпийская деревня',
+};
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(0.0001, edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+export function computeZoneProgress(
+  z: number,
+  trackLength: number,
+  cutoffs: [number, number]
+): {
+  phase: ZonePhase;
+  plateauWeight: number;
+  canyonWeight: number;
+  villageWeight: number;
+} {
+  const frac = Math.max(0, Math.min(1, z / Math.max(1, trackLength)));
+  const [c1, c2] = cutoffs;
+  const blend = 0.085;
+
+  const canyonEnter = smoothstep(c1 - blend, c1 + blend, frac);
+  const villageEnter = smoothstep(c2 - blend, c2 + blend, frac);
+
+  const plateauWeight = Math.max(0, 1 - canyonEnter);
+  const canyonWeight = Math.max(0, canyonEnter * (1 - villageEnter));
+  const villageWeight = Math.max(0, villageEnter);
+
+  const phase: ZonePhase =
+    frac >= c2 ? 'village' : frac >= c1 ? 'canyon' : 'plateau';
+
+  return { phase, plateauWeight, canyonWeight, villageWeight };
+}
+
 export const TRACK_CONFIGS: Record<TrackModeId, TrackConfig> = {
   glacier: {
     id: 'glacier',
     name: 'Золотой ледник',
-    subtitle: 'Дневная трасса Лиги · Баланс скорости и виражей',
-    length: 2600,
+    subtitle: 'Дневной спуск: плато · ледяной каньон · деревня',
+    length: 3900,
     slope: 0.23,
-    rockCount: 54,
-    rampSpacing: 310,
+    rockCount: 78,
+    rampSpacing: 330,
     frostMultiplier: 1.0,
     difficultyLabel: 'Стандарт · ×1.0 FROST',
     fogColor: 0xd6e6fa,
@@ -34,15 +73,54 @@ export const TRACK_CONFIGS: Record<TrackModeId, TrackConfig> = {
     snowBankColor: 0xc5dcf8,
     snowRidgeColor: 0x475c7a,
     skyMode: 0,
+    zoneCutoffs: [0.34, 0.68],
+    zones: {
+      plateau: {
+        fogColor: 0xd6e6fa,
+        fogDensity: 0.0042,
+        sunColor: 0xffe8c2,
+        sunIntensity: 2.55,
+        hemiSky: 0xdbeafe,
+        hemiGround: 0x334155,
+        hemiIntensity: 0.92,
+        rimColor: 0x7dd3fc,
+        headlightIntensity: 0,
+        exposure: 1.08,
+      },
+      canyon: {
+        fogColor: 0x102d46,
+        fogDensity: 0.0068,
+        sunColor: 0x99f6e4,
+        sunIntensity: 1.55,
+        hemiSky: 0x67e8f9,
+        hemiGround: 0x0f1f33,
+        hemiIntensity: 0.78,
+        rimColor: 0x22d3ee,
+        headlightIntensity: 44,
+        exposure: 1.15,
+      },
+      village: {
+        fogColor: 0x26324d,
+        fogDensity: 0.0048,
+        sunColor: 0xffb86c,
+        sunIntensity: 1.85,
+        hemiSky: 0x93c5fd,
+        hemiGround: 0x422a1d,
+        hemiIntensity: 0.86,
+        rimColor: 0xfbbf24,
+        headlightIntensity: 22,
+        exposure: 1.14,
+      },
+    },
   },
   aurora: {
     id: 'aurora',
     name: 'Северное сияние',
-    subtitle: 'Ночной спуск под авророй с фарой на носу',
-    length: 2700,
+    subtitle: 'Ночной спуск под авророй с фарой и кристаллами',
+    length: 4050,
     slope: 0.25,
-    rockCount: 68,
-    rampSpacing: 280,
+    rockCount: 96,
+    rampSpacing: 300,
     frostMultiplier: 1.35,
     difficultyLabel: 'Хард · ×1.35 FROST',
     fogColor: 0x0b1730,
@@ -55,15 +133,54 @@ export const TRACK_CONFIGS: Record<TrackModeId, TrackConfig> = {
     snowBankColor: 0x6086b8,
     snowRidgeColor: 0x1e293b,
     skyMode: 1,
+    zoneCutoffs: [0.34, 0.68],
+    zones: {
+      plateau: {
+        fogColor: 0x0b1730,
+        fogDensity: 0.005,
+        sunColor: 0x99f6e4,
+        sunIntensity: 1.55,
+        hemiSky: 0x2dd4bf,
+        hemiGround: 0x0f172a,
+        hemiIntensity: 0.68,
+        rimColor: 0x2dd4bf,
+        headlightIntensity: 62,
+        exposure: 1.24,
+      },
+      canyon: {
+        fogColor: 0x071a2d,
+        fogDensity: 0.0072,
+        sunColor: 0x5eead4,
+        sunIntensity: 1.25,
+        hemiSky: 0x38bdf8,
+        hemiGround: 0x091322,
+        hemiIntensity: 0.64,
+        rimColor: 0x38bdf8,
+        headlightIntensity: 78,
+        exposure: 1.28,
+      },
+      village: {
+        fogColor: 0x161f38,
+        fogDensity: 0.0049,
+        sunColor: 0xfdba74,
+        sunIntensity: 1.5,
+        hemiSky: 0x60a5fa,
+        hemiGround: 0x3b2416,
+        hemiIntensity: 0.74,
+        rimColor: 0xfbbf24,
+        headlightIntensity: 48,
+        exposure: 1.24,
+      },
+    },
   },
   peak: {
     id: 'peak',
     name: 'Адреналин-Пик',
-    subtitle: 'Крутой склон, серия трамплинов и бешенный темп',
-    length: 2850,
+    subtitle: 'Крутой склон, закатные скалы и бешенный темп',
+    length: 4200,
     slope: 0.28,
-    rockCount: 74,
-    rampSpacing: 235,
+    rockCount: 105,
+    rampSpacing: 255,
     frostMultiplier: 1.65,
     difficultyLabel: 'Экстрим · ×1.65 FROST',
     fogColor: 0xeadcf2,
@@ -76,6 +193,165 @@ export const TRACK_CONFIGS: Record<TrackModeId, TrackConfig> = {
     snowBankColor: 0xd8c3e8,
     snowRidgeColor: 0x4c3a5c,
     skyMode: 2,
+    zoneCutoffs: [0.35, 0.7],
+    zones: {
+      plateau: {
+        fogColor: 0xeadcf2,
+        fogDensity: 0.0045,
+        sunColor: 0xfdba74,
+        sunIntensity: 2.75,
+        hemiSky: 0xfde68a,
+        hemiGround: 0x3b2f4a,
+        hemiIntensity: 0.9,
+        rimColor: 0xf472b6,
+        headlightIntensity: 0,
+        exposure: 1.1,
+      },
+      canyon: {
+        fogColor: 0x1e2040,
+        fogDensity: 0.0066,
+        sunColor: 0x93c5fd,
+        sunIntensity: 1.65,
+        hemiSky: 0x67e8f9,
+        hemiGround: 0x16142e,
+        hemiIntensity: 0.76,
+        rimColor: 0x38bdf8,
+        headlightIntensity: 48,
+        exposure: 1.16,
+      },
+      village: {
+        fogColor: 0x2e233b,
+        fogDensity: 0.0048,
+        sunColor: 0xfbbf24,
+        sunIntensity: 2.05,
+        hemiSky: 0xfca5a5,
+        hemiGround: 0x432818,
+        hemiIntensity: 0.85,
+        rimColor: 0xf59e0b,
+        headlightIntensity: 24,
+        exposure: 1.14,
+      },
+    },
+  },
+  canyon: {
+    id: 'canyon',
+    name: 'Кристальный каньон',
+    subtitle: 'Глубокое ущелье, ледяные арки и светящиеся пещеры',
+    length: 4100,
+    slope: 0.26,
+    rockCount: 92,
+    rampSpacing: 285,
+    frostMultiplier: 1.45,
+    difficultyLabel: 'Каньон · ×1.45 FROST',
+    fogColor: 0x102c44,
+    fogDensity: 0.0058,
+    sunColor: 0x7dd3fc,
+    sunIntensity: 1.9,
+    hemiSky: 0x67e8f9,
+    hemiGround: 0x0c1b2e,
+    snowCenterColor: 0xe6f8ff,
+    snowBankColor: 0x76b8e0,
+    snowRidgeColor: 0x173754,
+    skyMode: 3,
+    zoneCutoffs: [0.22, 0.78],
+    zones: {
+      plateau: {
+        fogColor: 0x99cce8,
+        fogDensity: 0.0048,
+        sunColor: 0xdbeafe,
+        sunIntensity: 2.15,
+        hemiSky: 0xbae6fd,
+        hemiGround: 0x1e3a5f,
+        hemiIntensity: 0.86,
+        rimColor: 0x38bdf8,
+        headlightIntensity: 16,
+        exposure: 1.1,
+      },
+      canyon: {
+        fogColor: 0x0a253b,
+        fogDensity: 0.0072,
+        sunColor: 0x67e8f9,
+        sunIntensity: 1.45,
+        hemiSky: 0x22d3ee,
+        hemiGround: 0x071526,
+        hemiIntensity: 0.76,
+        rimColor: 0x2dd4bf,
+        headlightIntensity: 68,
+        exposure: 1.2,
+      },
+      village: {
+        fogColor: 0x1d2b44,
+        fogDensity: 0.005,
+        sunColor: 0xfdba74,
+        sunIntensity: 1.8,
+        hemiSky: 0x93c5fd,
+        hemiGround: 0x3c2416,
+        hemiIntensity: 0.82,
+        rimColor: 0xfbbf24,
+        headlightIntensity: 32,
+        exposure: 1.16,
+      },
+    },
+  },
+  village: {
+    id: 'village',
+    name: 'Вечерний курорт',
+    subtitle: 'Альпийская деревня, тёплые фонари и деревянные арки',
+    length: 3950,
+    slope: 0.24,
+    rockCount: 74,
+    rampSpacing: 315,
+    frostMultiplier: 1.25,
+    difficultyLabel: 'Курорт · ×1.25 FROST',
+    fogColor: 0x24314f,
+    fogDensity: 0.0047,
+    sunColor: 0xffb366,
+    sunIntensity: 2.05,
+    hemiSky: 0x93c5fd,
+    hemiGround: 0x3d2518,
+    snowCenterColor: 0xf8f3ee,
+    snowBankColor: 0x9cb4d6,
+    snowRidgeColor: 0x333c57,
+    skyMode: 4,
+    zoneCutoffs: [0.24, 0.48],
+    zones: {
+      plateau: {
+        fogColor: 0x7c97c2,
+        fogDensity: 0.0044,
+        sunColor: 0xffd199,
+        sunIntensity: 2.2,
+        hemiSky: 0xc7d2fe,
+        hemiGround: 0x2b364d,
+        hemiIntensity: 0.88,
+        rimColor: 0xfdba74,
+        headlightIntensity: 10,
+        exposure: 1.12,
+      },
+      canyon: {
+        fogColor: 0x162b46,
+        fogDensity: 0.0062,
+        sunColor: 0x93c5fd,
+        sunIntensity: 1.55,
+        hemiSky: 0x67e8f9,
+        hemiGround: 0x111d33,
+        hemiIntensity: 0.78,
+        rimColor: 0x38bdf8,
+        headlightIntensity: 42,
+        exposure: 1.16,
+      },
+      village: {
+        fogColor: 0x1f2740,
+        fogDensity: 0.0047,
+        sunColor: 0xffa94d,
+        sunIntensity: 1.9,
+        hemiSky: 0x818cf8,
+        hemiGround: 0x4a2a16,
+        hemiIntensity: 0.86,
+        rimColor: 0xfbbf24,
+        headlightIntensity: 28,
+        exposure: 1.18,
+      },
+    },
   },
 };
 
@@ -106,7 +382,16 @@ export function createRng(seedNum: number): () => number {
 
 export function getTrackCurveParams(seedStr: string, trackId: TrackModeId = 'glacier') {
   const rng = createRng(hashSeed(`${seedStr}_${trackId}`));
-  const curveScale = trackId === 'peak' ? 1.22 : trackId === 'aurora' ? 1.12 : 1.0;
+  const curveScale =
+    trackId === 'peak'
+      ? 1.22
+      : trackId === 'canyon'
+        ? 1.16
+        : trackId === 'aurora'
+          ? 1.12
+          : trackId === 'village'
+            ? 1.04
+            : 1.0;
   return {
     amp1: (12 + rng() * 10) * curveScale,
     freq1: 0.0042 + rng() * 0.0014,
@@ -257,7 +542,7 @@ export function buildClubGhosts(seedStr: string, trackId: TrackModeId = 'glacier
 
   return specs.map((sp) => {
     const samples: GhostSample[] = [];
-    const steps = 90;
+    const steps = 135;
     for (let i = 0; i <= steps; i++) {
       const frac = i / steps;
       const t = frac * sp.finishTime;
@@ -341,6 +626,8 @@ export function createDefaultProfile(identity: { id: string; name: string; handl
       glacier: null,
       aurora: null,
       peak: null,
+      canyon: null,
+      village: null,
     },
     selectedTrack: 'glacier',
     bestGhost: null,

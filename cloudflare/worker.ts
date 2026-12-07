@@ -1,0 +1,805 @@
+// Cloudflare Workers + Durable Objects backend for «Ледяной Желоб»
+// Implements 1:1 WebSocket room/matchmaking/telemetry parity with server.ts
+
+interface Env {
+  ROOMS: DurableObjectNamespace;
+  MATCHMAKER: DurableObjectNamespace;
+}
+
+type TrackModeId = 'glacier' | 'aurora' | 'peak' | 'canyon' | 'village';
+type SledSkinId = 'classic_wood' | 'arctic_carbon' | 'olympic_gold' | 'cyber_skiff';
+
+interface PlayerInput {
+  id: string;
+  name: string;
+  handle: string;
+  skinId: SledSkinId;
+}
+
+interface RoomPlayer {
+  clientId: string;
+  ws: WebSocket;
+  id: string;
+  name: string;
+  handle: string;
+  skinId: SledSkinId;
+  ready: boolean;
+  isHost: boolean;
+  connected: boolean;
+  finishTime: number | null;
+  maxSpeedKmh: number;
+  tricksDone: number;
+  z: number;
+  x: number;
+  y: number;
+  vx: number;
+  roll: number;
+  flipProgress: number;
+  nitroActive: boolean;
+  speedKmh: number;
+  emote: string | null;
+  emoteAt: number;
+}
+
+interface Room {
+  code: string;
+  trackId: TrackModeId;
+  status: 'lobby' | 'racing' | 'results';
+  raceSeed: string | null;
+  hostId: string;
+  players: Map<string, RoomPlayer>;
+  createdAt: number;
+}
+
+const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+const CORS_HEADERS: Record<string, string> = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
+};
+
+function makeCode(len = 5): string {
+  let out = '';
+  for (let i = 0; i < len; i++) {
+    out += ROOM_CHARS[Math.floor(Math.random() * ROOM_CHARS.length)];
+  }
+  return out;
+}
+
+function sanitizeTrack(raw: unknown): TrackModeId {
+  if (raw === 'aurora' || raw === 'peak' || raw === 'canyon' || raw === 'village') return raw;
+  return 'glacier';
+}
+
+function sanitizeSkin(raw: unknown): SledSkinId {
+  if (raw === 'arctic_carbon' || raw === 'olympic_gold' || raw === 'cyber_skiff') return raw;
+  return 'classic_wood';
+}
+
+function sanitizePlayer(raw: unknown, fallbackId: string): PlayerInput {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim().slice(0, 40) : fallbackId;
+  const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim().slice(0, 22) : 'Райдер';
+  const handle = typeof obj.handle === 'string' && obj.handle.trim() ? obj.handle.trim().slice(0, 24) : '@rider';
+  return {
+    id,
+    name,
+    handle,
+    skinId: sanitizeSkin(obj.skinId),
+  };
+}
+
+function sendJson(ws: WebSocket, payload: unknown) {
+  try {
+    if (ws.readyState === 1) {
+      ws.send(JSON.stringify(payload));
+    }
+  } catch {
+    // Ignore closed socket writes
+  }
+}
+
+function serializeRoom(room: Room) {
+  return {
+    code: room.code,
+    trackId: room.trackId,
+    status: room.status,
+    raceSeed: room.raceSeed,
+    hostId: room.hostId,
+    players: Array.from(room.players.values()).map((p) => ({
+      id: p.id,
+      name: p.name,
+      handle: p.handle,
+      skinId: p.skinId,
+      ready: p.ready,
+      isHost: p.id === room.hostId,
+      connected: p.connected,
+      finishTime: p.finishTime,
+      maxSpeedKmh: p.maxSpeedKmh,
+      tricksDone: p.tricksDone,
+    })),
+  };
+}
+
+function createRoomPlayer(
+  clientId: string,
+  ws: WebSocket,
+  player: PlayerInput,
+  isHost: boolean
+): RoomPlayer {
+  return {
+    clientId,
+    ws,
+    ...player,
+    ready: false,
+    isHost,
+    connected: true,
+    finishTime: null,
+    maxSpeedKmh: 0,
+    tricksDone: 0,
+    z: 0,
+    x: 0,
+    y: 0,
+    vx: 0,
+    roll: 0,
+    flipProgress: 0,
+    nitroActive: false,
+    speedKmh: 0,
+    emote: null,
+    emoteAt: 0,
+  };
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    const url = new URL(request.url);
+
+    if (url.pathname === '/api/health') {
+      return Response.json({ ok: true, runtime: 'cloudflare-workers' }, { headers: CORS_HEADERS });
+    }
+
+    if (url.pathname === '/api/challenge' || url.pathname.startsWith('/api/challenge/')) {
+      const id = env.MATCHMAKER.idFromName('global-hub');
+      const stub = env.MATCHMAKER.get(id);
+      const res = await stub.fetch(request);
+      const headers = new Headers(res.headers);
+      Object.entries(CORS_HEADERS).forEach(([k, v]) => headers.set(k, v));
+      return new Response(res.body, { status: res.status, headers });
+    }
+
+    if (url.pathname === '/ws') {
+      const roomCode = url.searchParams.get('room')?.toUpperCase();
+      if (roomCode) {
+        const doId = env.ROOMS.idFromName(`room_${roomCode}`);
+        return env.ROOMS.get(doId).fetch(request);
+      }
+      const hubId = env.MATCHMAKER.idFromName('global-hub');
+      return env.MATCHMAKER.get(hubId).fetch(request);
+    }
+
+    return new Response('Not found', { status: 404 });
+  },
+};
+
+export class MatchmakerDO {
+  private state: DurableObjectState;
+  private rooms = new Map<string, Room>();
+  private clientToRoom = new Map<string, string>();
+  private queue: Array<{ clientId: string; ws: WebSocket; player: PlayerInput; trackId: TrackModeId }> = [];
+
+  constructor(state: DurableObjectState) {
+    this.state = state;
+  }
+
+  private broadcastRoom(room: Room, payload: unknown, excludeClientId?: string) {
+    const encoded = JSON.stringify(payload);
+    room.players.forEach((p) => {
+      if (excludeClientId && p.clientId === excludeClientId) return;
+      if (p.ws.readyState === 1) {
+        try {
+          p.ws.send(encoded);
+        } catch {
+          // Ignore closed socket
+        }
+      }
+    });
+  }
+
+  private broadcastRoomState(room: Room) {
+    this.broadcastRoom(room, { type: 'room:state', room: serializeRoom(room) });
+  }
+
+  private removeFromQueue(clientId: string) {
+    const idx = this.queue.findIndex((q) => q.clientId === clientId);
+    if (idx !== -1) this.queue.splice(idx, 1);
+  }
+
+  private leaveCurrentRoom(clientId: string) {
+    const code = this.clientToRoom.get(clientId);
+    if (!code) return;
+    this.clientToRoom.delete(clientId);
+
+    const room = this.rooms.get(code);
+    if (!room) return;
+
+    room.players.delete(clientId);
+    if (room.players.size === 0) {
+      this.rooms.delete(code);
+      return;
+    }
+
+    const remaining = Array.from(room.players.values());
+    if (!remaining.some((p) => p.id === room.hostId)) {
+      room.hostId = remaining[0].id;
+      remaining[0].isHost = true;
+    }
+
+    if (room.status === 'racing' && remaining.length < 2) {
+      room.status = 'lobby';
+      remaining.forEach((p) => {
+        p.ready = false;
+        p.finishTime = null;
+      });
+    }
+
+    this.broadcastRoomState(room);
+  }
+
+  private tryStartRoomRace(room: Room) {
+    const list = Array.from(room.players.values());
+    if (list.length < 2) return;
+    if (!list.every((p) => p.ready)) return;
+
+    room.status = 'racing';
+    room.raceSeed = `live_${room.code}_${Date.now()}`;
+    list.forEach((p) => {
+      p.finishTime = null;
+      p.maxSpeedKmh = 0;
+      p.tricksDone = 0;
+      p.z = 0;
+      p.x = 0;
+      p.y = 0;
+      p.vx = 0;
+      p.roll = 0;
+      p.flipProgress = 0;
+      p.nitroActive = false;
+      p.speedKmh = 0;
+      p.emote = null;
+    });
+
+    this.broadcastRoom(room, {
+      type: 'race:start',
+      code: room.code,
+      trackId: room.trackId,
+      raceSeed: room.raceSeed,
+      players: serializeRoom(room).players,
+    });
+  }
+
+  private broadcastRivalsTelemetry(room: Room, senderClientId: string) {
+    const now = Date.now();
+    room.players.forEach((recipient) => {
+      if (recipient.clientId === senderClientId) return;
+      const rivals: Array<Record<string, unknown>> = [];
+      room.players.forEach((other) => {
+        if (other.clientId === recipient.clientId) return;
+        const emoteActive = other.emote && now - other.emoteAt < 2800 ? other.emote : null;
+        rivals.push({
+          id: other.id,
+          name: other.name,
+          handle: other.handle,
+          skinId: other.skinId,
+          z: other.z,
+          x: other.x,
+          y: other.y,
+          vx: other.vx,
+          roll: other.roll,
+          flipProgress: other.flipProgress,
+          nitroActive: other.nitroActive,
+          speedKmh: other.speedKmh,
+          finished: other.finishTime !== null,
+          finishTime: other.finishTime,
+          emote: emoteActive,
+          emoteAt: other.emoteAt,
+        });
+      });
+      sendJson(recipient.ws, { type: 'race:rivals', rivals });
+    });
+  }
+
+  private computeAndBroadcastResults(room: Room) {
+    const list = Array.from(room.players.values());
+    const allFinished = list.every((p) => p.finishTime !== null);
+    const sorted = [...list].sort((a, b) => {
+      if (a.finishTime !== null && b.finishTime !== null) return a.finishTime - b.finishTime;
+      if (a.finishTime !== null) return -1;
+      if (b.finishTime !== null) return 1;
+      return b.z - a.z;
+    });
+
+    const results = sorted.map((p, idx) => ({
+      id: p.id,
+      name: p.name,
+      handle: p.handle,
+      skinId: p.skinId,
+      finishTime: p.finishTime,
+      maxSpeedKmh: p.maxSpeedKmh,
+      tricksDone: p.tricksDone,
+      rank: idx + 1,
+    }));
+
+    this.broadcastRoom(room, { type: 'room:results', code: room.code, results });
+
+    if (allFinished) {
+      room.status = 'lobby';
+      list.forEach((p) => {
+        p.ready = false;
+      });
+      this.broadcastRoomState(room);
+    }
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (url.pathname === '/api/challenge' && request.method === 'POST') {
+      const body = (await request.json()) as { ghost?: unknown };
+      if (!body?.ghost || typeof body.ghost !== 'object') {
+        return Response.json({ error: 'Invalid challenge payload' }, { status: 400 });
+      }
+      const id = makeCode(6).toLowerCase();
+      await this.state.storage.put(`ch_${id}`, body.ghost);
+      return Response.json({ id: `c_${id}` });
+    }
+
+    if (url.pathname.startsWith('/api/challenge/') && request.method === 'GET') {
+      const rawId = (url.pathname.split('/').pop() || '').replace(/^c_/, '').toLowerCase();
+      const ghost = await this.state.storage.get(`ch_${rawId}`);
+      if (!ghost) return Response.json({ error: 'Challenge not found' }, { status: 404 });
+      return Response.json({ ghost });
+    }
+
+    if (request.headers.get('Upgrade') === 'websocket') {
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      server.accept();
+
+      const clientId = `cf_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 6)}`;
+      sendJson(server, { type: 'connected', clientId, queueSize: this.queue.length });
+
+      server.addEventListener('message', (evt) => {
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(String(evt.data)) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+
+        const type = String(msg.type || '');
+
+        if (type === 'room:create') {
+          this.removeFromQueue(clientId);
+          this.leaveCurrentRoom(clientId);
+
+          let code = makeCode(5);
+          while (this.rooms.has(code)) code = makeCode(5);
+
+          const player = sanitizePlayer(msg.player, clientId);
+          const trackId = sanitizeTrack(msg.trackId);
+          const room: Room = {
+            code,
+            trackId,
+            status: 'lobby',
+            raceSeed: null,
+            hostId: player.id,
+            players: new Map(),
+            createdAt: Date.now(),
+          };
+          room.players.set(clientId, createRoomPlayer(clientId, server, player, true));
+          this.rooms.set(code, room);
+          this.clientToRoom.set(clientId, code);
+          this.broadcastRoomState(room);
+          return;
+        }
+
+        if (type === 'room:join') {
+          this.removeFromQueue(clientId);
+          this.leaveCurrentRoom(clientId);
+
+          const code = String(msg.code || '').trim().toUpperCase();
+          const room = this.rooms.get(code);
+          if (!room) {
+            sendJson(server, { type: 'error', message: `Комната ${code || '—'} не найдена` });
+            return;
+          }
+          if (room.players.size >= 4) {
+            sendJson(server, { type: 'error', message: 'Комната уже заполнена (максимум 4 игрока)' });
+            return;
+          }
+          if (room.status === 'racing') {
+            sendJson(server, { type: 'error', message: 'Заезд в этой комнате уже идёт — дождитесь финиша' });
+            return;
+          }
+
+          const player = sanitizePlayer(msg.player, clientId);
+          room.players.set(clientId, createRoomPlayer(clientId, server, player, false));
+          this.clientToRoom.set(clientId, code);
+          this.broadcastRoomState(room);
+          return;
+        }
+
+        if (type === 'queue:join') {
+          this.leaveCurrentRoom(clientId);
+          this.removeFromQueue(clientId);
+
+          const player = sanitizePlayer(msg.player, clientId);
+          const trackId = sanitizeTrack(msg.trackId);
+
+          const matchIdx = this.queue.findIndex(
+            (q) => q.clientId !== clientId && q.ws.readyState === 1
+          );
+          if (matchIdx !== -1) {
+            const opponent = this.queue.splice(matchIdx, 1)[0];
+            let code = makeCode(5);
+            while (this.rooms.has(code)) code = makeCode(5);
+
+            const room: Room = {
+              code,
+              trackId: opponent.trackId,
+              status: 'lobby',
+              raceSeed: null,
+              hostId: opponent.player.id,
+              players: new Map(),
+              createdAt: Date.now(),
+            };
+            room.players.set(
+              opponent.clientId,
+              createRoomPlayer(opponent.clientId, opponent.ws, opponent.player, true)
+            );
+            room.players.set(clientId, createRoomPlayer(clientId, server, player, false));
+
+            this.rooms.set(code, room);
+            this.clientToRoom.set(opponent.clientId, code);
+            this.clientToRoom.set(clientId, code);
+            this.broadcastRoomState(room);
+            return;
+          }
+
+          this.queue.push({ clientId, ws: server, player, trackId });
+          sendJson(server, {
+            type: 'queue:waiting',
+            queueSize: this.queue.length,
+            trackId,
+          });
+          return;
+        }
+
+        if (type === 'queue:leave') {
+          this.removeFromQueue(clientId);
+          return;
+        }
+
+        if (type === 'room:leave') {
+          this.removeFromQueue(clientId);
+          this.leaveCurrentRoom(clientId);
+          return;
+        }
+
+        const code = this.clientToRoom.get(clientId);
+        if (!code) return;
+        const room = this.rooms.get(code);
+        if (!room) return;
+        const sender = room.players.get(clientId);
+        if (!sender) return;
+
+        if (type === 'room:set_track') {
+          if (sender.id !== room.hostId || room.status === 'racing') return;
+          room.trackId = sanitizeTrack(msg.trackId);
+          room.players.forEach((p) => {
+            p.ready = false;
+          });
+          this.broadcastRoomState(room);
+          return;
+        }
+
+        if (type === 'room:ready') {
+          if (room.status === 'racing') return;
+          sender.ready = Boolean(msg.ready);
+          if (msg.skinId) {
+            sender.skinId = sanitizeSkin(msg.skinId);
+          }
+          this.broadcastRoomState(room);
+          this.tryStartRoomRace(room);
+          return;
+        }
+
+        if (type === 'race:telemetry') {
+          if (room.status !== 'racing') return;
+          sender.z = Number(msg.z) || 0;
+          sender.x = Number(msg.x) || 0;
+          sender.y = Number(msg.y) || 0;
+          sender.vx = Number(msg.vx) || 0;
+          sender.roll = Number(msg.roll) || 0;
+          sender.flipProgress = Number(msg.flipProgress) || 0;
+          sender.nitroActive = Boolean(msg.nitroActive);
+          sender.speedKmh = Number(msg.speedKmh) || 0;
+          this.broadcastRivalsTelemetry(room, clientId);
+          return;
+        }
+
+        if (type === 'race:event') {
+          if (room.status !== 'racing') return;
+          const kind = String(msg.kind || '');
+          if (kind === 'frost_wave') {
+            this.broadcastRoom(
+              room,
+              { type: 'race:incoming_wave', fromId: sender.id, fromName: sender.name },
+              clientId
+            );
+          } else if (kind === 'emote') {
+            const emoji = String(msg.value || '🔥').slice(0, 6);
+            sender.emote = emoji;
+            sender.emoteAt = Date.now();
+            this.broadcastRoom(
+              room,
+              { type: 'race:emote', fromId: sender.id, fromName: sender.name, emoji },
+              clientId
+            );
+          }
+          return;
+        }
+
+        if (type === 'race:finish') {
+          if (room.status !== 'racing') return;
+          if (sender.finishTime === null) {
+            sender.finishTime = Math.max(10, Number(msg.finishTime) || 0);
+            sender.maxSpeedKmh = Math.max(0, Number(msg.maxSpeedKmh) || 0);
+            sender.tricksDone = Math.max(0, Number(msg.tricksDone) || 0);
+          }
+          this.computeAndBroadcastResults(room);
+        }
+      });
+
+      server.addEventListener('close', () => {
+        this.removeFromQueue(clientId);
+        this.leaveCurrentRoom(clientId);
+      });
+
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    return new Response('OK');
+  }
+}
+
+// Optional isolated room DO export (compatible with ?room=CODE routing and wrangler.toml migrations)
+export class IceChuteRoomDO {
+  private sessions = new Map<string, RoomPlayer>();
+  private trackId: TrackModeId = 'glacier';
+  private status: 'lobby' | 'racing' | 'results' = 'lobby';
+  private raceSeed: string | null = null;
+  private hostId = '';
+
+  constructor(_state: DurableObjectState) {}
+
+  async fetch(request: Request): Promise<Response> {
+    if (request.headers.get('Upgrade') !== 'websocket') {
+      return new Response('Expected WebSocket', { status: 426 });
+    }
+    const url = new URL(request.url);
+    const roomCode = (url.searchParams.get('room') || 'ROOM').toUpperCase();
+
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    server.accept();
+
+    const clientId = `cf_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 6)}`;
+    sendJson(server, { type: 'connected', clientId, queueSize: 0 });
+
+    server.addEventListener('message', (evt) => {
+      try {
+        const msg = JSON.parse(String(evt.data)) as Record<string, unknown>;
+        const type = String(msg.type || '');
+
+        if (type === 'room:join' || type === 'room:create') {
+          const player = sanitizePlayer(msg.player, clientId);
+          if (!this.hostId) this.hostId = player.id;
+          if (type === 'room:create' && msg.trackId) {
+            this.trackId = sanitizeTrack(msg.trackId);
+          }
+          this.sessions.set(clientId, createRoomPlayer(clientId, server, player, player.id === this.hostId));
+          this.broadcastRoomState(roomCode);
+        } else if (type === 'room:set_track') {
+          const p = this.sessions.get(clientId);
+          if (p && p.id === this.hostId && this.status !== 'racing') {
+            this.trackId = sanitizeTrack(msg.trackId);
+            this.sessions.forEach((sp) => {
+              sp.ready = false;
+            });
+            this.broadcastRoomState(roomCode);
+          }
+        } else if (type === 'room:ready') {
+          const p = this.sessions.get(clientId);
+          if (p && this.status !== 'racing') {
+            p.ready = Boolean(msg.ready);
+            if (msg.skinId) p.skinId = sanitizeSkin(msg.skinId);
+            this.broadcastRoomState(roomCode);
+            const list = Array.from(this.sessions.values());
+            if (list.length >= 2 && list.every((sp) => sp.ready)) {
+              this.status = 'racing';
+              this.raceSeed = `live_${roomCode}_${Date.now()}`;
+              list.forEach((sp) => {
+                sp.finishTime = null;
+                sp.maxSpeedKmh = 0;
+                sp.tricksDone = 0;
+              });
+              this.broadcastAll({
+                type: 'race:start',
+                code: roomCode,
+                trackId: this.trackId,
+                raceSeed: this.raceSeed,
+                players: this.serializePlayers(),
+              });
+            }
+          }
+        } else if (type === 'race:telemetry') {
+          const p = this.sessions.get(clientId);
+          if (!p || this.status !== 'racing') return;
+          p.z = Number(msg.z) || 0;
+          p.x = Number(msg.x) || 0;
+          p.y = Number(msg.y) || 0;
+          p.vx = Number(msg.vx) || 0;
+          p.roll = Number(msg.roll) || 0;
+          p.flipProgress = Number(msg.flipProgress) || 0;
+          p.nitroActive = Boolean(msg.nitroActive);
+          p.speedKmh = Number(msg.speedKmh) || 0;
+          this.broadcastRivals(clientId);
+        } else if (type === 'race:event') {
+          const p = this.sessions.get(clientId);
+          if (!p || this.status !== 'racing') return;
+          if (msg.kind === 'frost_wave') {
+            this.broadcastExcept(clientId, { type: 'race:incoming_wave', fromId: p.id, fromName: p.name });
+          } else if (msg.kind === 'emote') {
+            p.emote = String(msg.value || '🔥').slice(0, 6);
+            p.emoteAt = Date.now();
+            this.broadcastExcept(clientId, {
+              type: 'race:emote',
+              fromId: p.id,
+              fromName: p.name,
+              emoji: p.emote,
+            });
+          }
+        } else if (type === 'race:finish') {
+          const p = this.sessions.get(clientId);
+          if (!p || this.status !== 'racing') return;
+          if (p.finishTime === null) {
+            p.finishTime = Math.max(10, Number(msg.finishTime) || 0);
+            p.maxSpeedKmh = Math.max(0, Number(msg.maxSpeedKmh) || 0);
+            p.tricksDone = Math.max(0, Number(msg.tricksDone) || 0);
+          }
+          const list = Array.from(this.sessions.values());
+          const sorted = [...list].sort((a, b) => {
+            if (a.finishTime !== null && b.finishTime !== null) return a.finishTime - b.finishTime;
+            if (a.finishTime !== null) return -1;
+            if (b.finishTime !== null) return 1;
+            return b.z - a.z;
+          });
+          this.broadcastAll({
+            type: 'room:results',
+            code: roomCode,
+            results: sorted.map((sp, idx) => ({
+              id: sp.id,
+              name: sp.name,
+              handle: sp.handle,
+              skinId: sp.skinId,
+              finishTime: sp.finishTime,
+              maxSpeedKmh: sp.maxSpeedKmh,
+              tricksDone: sp.tricksDone,
+              rank: idx + 1,
+            })),
+          });
+          if (list.every((sp) => sp.finishTime !== null)) {
+            this.status = 'lobby';
+            list.forEach((sp) => {
+              sp.ready = false;
+            });
+            this.broadcastRoomState(roomCode);
+          }
+        }
+      } catch {
+        // Ignore invalid frames
+      }
+    });
+
+    server.addEventListener('close', () => {
+      this.sessions.delete(clientId);
+      const list = Array.from(this.sessions.values());
+      if (list.length > 0 && !list.some((p) => p.id === this.hostId)) {
+        this.hostId = list[0].id;
+        list[0].isHost = true;
+      }
+      if (list.length > 0) this.broadcastRoomState(roomCode);
+    });
+
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  private serializePlayers() {
+    return Array.from(this.sessions.values()).map((p) => ({
+      id: p.id,
+      name: p.name,
+      handle: p.handle,
+      skinId: p.skinId,
+      ready: p.ready,
+      isHost: p.id === this.hostId,
+      connected: p.connected,
+      finishTime: p.finishTime,
+      maxSpeedKmh: p.maxSpeedKmh,
+      tricksDone: p.tricksDone,
+    }));
+  }
+
+  private broadcastAll(payload: unknown) {
+    const raw = JSON.stringify(payload);
+    this.sessions.forEach((p) => {
+      if (p.ws.readyState === 1) p.ws.send(raw);
+    });
+  }
+
+  private broadcastExcept(skipClientId: string, payload: unknown) {
+    const raw = JSON.stringify(payload);
+    this.sessions.forEach((p, cid) => {
+      if (cid !== skipClientId && p.ws.readyState === 1) p.ws.send(raw);
+    });
+  }
+
+  private broadcastRivals(skipClientId: string) {
+    const now = Date.now();
+    this.sessions.forEach((recipient, recCid) => {
+      if (recCid === skipClientId) return;
+      const rivals: Array<Record<string, unknown>> = [];
+      this.sessions.forEach((other, otherCid) => {
+        if (otherCid === recCid) return;
+        const emoteActive = other.emote && now - other.emoteAt < 2800 ? other.emote : null;
+        rivals.push({
+          id: other.id,
+          name: other.name,
+          handle: other.handle,
+          skinId: other.skinId,
+          z: other.z,
+          x: other.x,
+          y: other.y,
+          vx: other.vx,
+          roll: other.roll,
+          flipProgress: other.flipProgress,
+          nitroActive: other.nitroActive,
+          speedKmh: other.speedKmh,
+          finished: other.finishTime !== null,
+          finishTime: other.finishTime,
+          emote: emoteActive,
+          emoteAt: other.emoteAt,
+        });
+      });
+      sendJson(recipient.ws, { type: 'race:rivals', rivals });
+    });
+  }
+
+  private broadcastRoomState(code: string) {
+    this.broadcastAll({
+      type: 'room:state',
+      room: {
+        code,
+        trackId: this.trackId,
+        status: this.status,
+        raceSeed: this.raceSeed,
+        hostId: this.hostId,
+        players: this.serializePlayers(),
+      },
+    });
+  }
+}
